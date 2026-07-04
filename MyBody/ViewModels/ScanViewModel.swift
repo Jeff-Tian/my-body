@@ -144,8 +144,11 @@ final class ScanViewModel {
         // 该方法会递归调用自己，每层 defer 独立保存/恢复原值，因此嵌套安全。
         let previousIdleTimerDisabled = UIApplication.shared.isIdleTimerDisabled
         UIApplication.shared.isIdleTimerDisabled = true
+        // 后台宽限：即使切到后台（来电/切 app/锁屏），争取 30s 把当前照片跑完。
+        BackgroundActivityManager.beginBackgroundTask(name: "ParsePhoto")
         defer {
             UIApplication.shared.isIdleTimerDisabled = previousIdleTimerDisabled
+            BackgroundActivityManager.endBackgroundTask()
         }
 
         let selected = selectedPhotos
@@ -285,6 +288,8 @@ final class ScanViewModel {
         if isBatchScanContext {
             photoService.recordRecognitionCompleted()
         }
+        // 批量完全结束，清理可能残留的重新识别断点。
+        BackgroundActivityManager.clearReparseCheckpoint()
         batchFinished = true
         isParsing = false
         LoggerService.shared.log("[ScanViewModel.finishBatch] 完成, batchFinished = \(batchFinished)")
@@ -307,6 +312,8 @@ final class ScanViewModel {
         reparseTotal = 0
         isBatchScanContext = false
         preloadedAsset = nil
+        // 用户手动复位，丢弃可能残留的重新识别断点。
+        BackgroundActivityManager.clearReparseCheckpoint()
     }
 
     /// 判断相册 assetId 是否已存在对应的 InBodyRecord，用于批量导入去重。
@@ -465,11 +472,13 @@ final class ScanViewModel {
         LoggerService.shared.log("[ScanViewModel.reparseDuplicateRecords] 被调用, duplicateAssetIds.count = \(duplicateAssetIds.count)")
 
         // 批量「重新识别」会逐张重新跑 OCR，可能持续数分钟。
-        // 保持屏幕常亮，避免锁屏后 app 被挂起/终止导致重跑中断、需从头开始。
+        // 保持屏幕常亮 + 后台宽限 + 断点，避免 app 被杀后全部重来。
         let previousIdleTimerDisabled = UIApplication.shared.isIdleTimerDisabled
         UIApplication.shared.isIdleTimerDisabled = true
+        BackgroundActivityManager.beginBackgroundTask(name: "ReparseLoop")
         defer {
             UIApplication.shared.isIdleTimerDisabled = previousIdleTimerDisabled
+            BackgroundActivityManager.endBackgroundTask()
         }
 
         guard let context = modelContext else {
@@ -480,7 +489,18 @@ final class ScanViewModel {
         let ids = duplicateAssetIds
         reparseTotal = ids.count
         reparseIndex = 0
-        
+
+        // 写入初始断点：如果 app 在循环中途被杀死，BGTaskScheduler 可从断点继续。
+        if !ids.isEmpty {
+            var checkpoint = ReparseCheckpoint(
+                remainingAssetIds: ids,
+                totalCount: ids.count,
+                completedCount: 0,
+                failedCount: 0
+            )
+            BackgroundActivityManager.saveReparseCheckpoint(checkpoint)
+        }
+
         LoggerService.shared.log("[ScanViewModel.reparseDuplicateRecords] ids = \(ids)")
 
         var succeeded = 0
@@ -518,9 +538,19 @@ final class ScanViewModel {
                 failed += 1
                 errors.append((assetId, error))
             }
+
+            // 每处理完一条，更新断点（增量保存，被杀时丢失最少进度）。
+            if var checkpoint = BackgroundActivityManager.loadReparseCheckpoint() {
+                checkpoint.remainingAssetIds.removeAll { $0 == assetId }
+                checkpoint.completedCount = succeeded
+                checkpoint.failedCount = failed
+                BackgroundActivityManager.saveReparseCheckpoint(checkpoint)
+            }
         }
 
         parseStageMessage = ""
+        // 全部完成或循环退出 → 清除断点。
+        BackgroundActivityManager.clearReparseCheckpoint()
         return (succeeded, failed, errors)
     }
 
@@ -532,11 +562,13 @@ final class ScanViewModel {
     @discardableResult
     func moveDetectedPhotosToShenjiAlbum() async -> Int {
         // 移动照片到「身记」相册需要 Photos 写入权限和 iCloud 同步，
-        // 大批量时也可能持续较久。保持屏幕常亮，避免中途锁屏导致失败。
+        // 大批量时也可能持续较久。保持屏幕常亮 + 后台宽限，避免中途锁屏导致失败。
         let previousIdleTimerDisabled = UIApplication.shared.isIdleTimerDisabled
         UIApplication.shared.isIdleTimerDisabled = true
+        BackgroundActivityManager.beginBackgroundTask(name: "MoveToShenjiAlbum")
         defer {
             UIApplication.shared.isIdleTimerDisabled = previousIdleTimerDisabled
+            BackgroundActivityManager.endBackgroundTask()
         }
 
         guard !scannedPhotos.isEmpty else {

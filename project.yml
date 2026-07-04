@@ -63,6 +63,16 @@ targets:
             echo "[Embed Git] WARN: Info.plist not found at $INFO_PLIST"
           fi
         basedOnDependencyAnalysis: false
+      - name: "Add BGTaskScheduler Info.plist entries"
+        script: |
+          INFO_PLIST="${TARGET_BUILD_DIR}/${INFOPLIST_PATH}"
+          # 后台处理模式：允许 app 在后台继续处理任务
+          /usr/libexec/PlistBuddy -c "Add :UIBackgroundModes array" "$INFO_PLIST" 2>/dev/null || true
+          /usr/libexec/PlistBuddy -c "Add :UIBackgroundModes:0 string processing" "$INFO_PLIST" 2>/dev/null || true
+          # 注册的 BGTask 标识符
+          /usr/libexec/PlistBuddy -c "Add :BGTaskSchedulerPermittedIdentifiers array" "$INFO_PLIST" 2>/dev/null || true
+          /usr/libexec/PlistBuddy -c "Add :BGTaskSchedulerPermittedIdentifiers:0 string brickverse.MyBodyApp.reparse" "$INFO_PLIST" 2>/dev/null || true
+        basedOnDependencyAnalysis: false
     settings:
       base:
         INFOPLIST_FILE: MyBody/Info.plist
