@@ -72,7 +72,7 @@ struct ChartDataPoint: Identifiable {
 final class TrendsViewModel {
     var records: [InBodyRecord] = []
     var selectedMetric: MetricType = .weight
-    var timeFilter: TimeFilter = .all
+    var timeFilter: TimeFilter = .last6
 
     private var modelContext: ModelContext?
 

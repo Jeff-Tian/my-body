@@ -39,22 +39,25 @@ struct HistoryListView: View {
                     .font(.subheadline)
                     .padding(.horizontal)
             } else {
-                ForEach(Array(records.enumerated()), id: \.element.id) { index, record in
-                    NavigationLink(destination: buildDestination(record: record, index: index)) {
-                        HistoryRow(record: record)
-                            .contentShape(Rectangle())
-                            .accessibilityIdentifier("history-row-\(index)")
-                            .accessibilityAddTraits(.isButton)
-                    }
-                    .buttonStyle(.plain)
-                    .contextMenu {
-                        Button(role: .destructive) {
-                            pendingDelete = record
-                        } label: {
-                            Label("删除", systemImage: "trash")
+                LazyVStack(spacing: 0) {
+                    ForEach(Array(records.enumerated()), id: \.element.id) { index, record in
+                        NavigationLink(destination: buildDestination(record: record, index: index)) {
+                            HistoryRow(record: record)
+                                .contentShape(Rectangle())
+                                .accessibilityIdentifier("history-row-\(index)")
+                                .accessibilityAddTraits(.isButton)
+                        }
+                        .buttonStyle(.plain)
+                        .contextMenu {
+                            Button(role: .destructive) {
+                                pendingDelete = record
+                            } label: {
+                                Label("删除", systemImage: "trash")
+                            }
                         }
                     }
                 }
+                .padding(.horizontal, 0)
             }
         }
         .alert(
@@ -93,10 +96,46 @@ struct HistoryListView: View {
 struct HistoryRow: View {
     let record: InBodyRecord
 
+    // Loads UIImage from Data off the main thread to avoid blocking UI.
+    private class ImageLoader: ObservableObject {
+        @Published var image: UIImage? = nil
+
+        init(id: UUID, data: Data?) {
+            Task.detached { [weak self] in
+                let fm = FileManager.default
+                let caches = fm.urls(for: .cachesDirectory, in: .userDomainMask).first!
+                let dir = caches.appendingPathComponent("mybody_thumbnails", isDirectory: true)
+                try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+                let fileURL = dir.appendingPathComponent("\(id.uuidString).png")
+
+                if fm.fileExists(atPath: fileURL.path), let img = UIImage(contentsOfFile: fileURL.path) {
+                    await MainActor.run { self?.image = img }
+                    return
+                }
+
+                guard let data = data, let src = UIImage(data: data) else { return }
+                let targetSize = CGSize(width: 200, height: 200)
+                let renderer = UIGraphicsImageRenderer(size: targetSize)
+                let thumb = renderer.image { _ in src.draw(in: CGRect(origin: .zero, size: targetSize)) }
+                if let png = thumb.pngData() {
+                    try? png.write(to: fileURL, options: .atomic)
+                }
+                await MainActor.run { self?.image = thumb }
+            }
+        }
+    }
+
+    @StateObject private var loader: ImageLoader
+
+    init(record: InBodyRecord) {
+        self.record = record
+        _loader = StateObject(wrappedValue: ImageLoader(id: record.id, data: record.photoData))
+    }
+
     var body: some View {
         HStack(spacing: 12) {
-            // Thumbnail
-            if let data = record.photoData, let uiImage = UIImage(data: data) {
+            // Thumbnail (decoded off-main-thread)
+            if let uiImage = loader.image {
                 Image(uiImage: uiImage)
                     .resizable()
                     .aspectRatio(contentMode: .fill)

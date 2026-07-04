@@ -265,6 +265,24 @@ final class ScanViewModel {
             try? context.save()
             savedCount += 1
 
+                // Pre-generate and cache thumbnail asynchronously to avoid
+                // doing work on first Trends view render.
+                Task.detached {
+                    let fm = FileManager.default
+                    let caches = fm.urls(for: .cachesDirectory, in: .userDomainMask).first!
+                    let dir = caches.appendingPathComponent("mybody_thumbnails", isDirectory: true)
+                    try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+                    let fileURL = dir.appendingPathComponent("\(record.id.uuidString).png")
+                    if fm.fileExists(atPath: fileURL.path) { return }
+                    guard let data = photoData, let img = UIImage(data: data) else { return }
+                    let targetSize = CGSize(width: 200, height: 200)
+                    let renderer = UIGraphicsImageRenderer(size: targetSize)
+                    let thumb = renderer.image { _ in img.draw(in: CGRect(origin: .zero, size: targetSize)) }
+                    if let png = thumb.pngData() {
+                        try? png.write(to: fileURL, options: .atomic)
+                    }
+                }
+
             // 可选：把体重写入系统「健康」App。失败时静默忽略，避免阻塞批量导入。
             // 带 SyncIdentifier(record.id)，重复扫描同一张相册照片不会产生重复 HK 样本。
             if UserDefaults.standard.bool(forKey: "syncWeightToHealth"),
