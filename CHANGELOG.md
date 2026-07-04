@@ -1,5 +1,26 @@
 # Changelog
 
+## [1.0] - 2026-07-04
+
+### zh-Hans
+- 写入体重数据时可记录具体测量时间。
+- 增强了日期识别功能。
+- 优化趋势页面加载逻辑，修复了 iOS 26 上的闪退问题。
+- 允许用户选择多张照片。
+- 扫描照片时自动过滤已处理的照片。
+- 重新识别过程支持断点续扫，并保持屏幕常亮。
+- 优化了缩略图逻辑。
+
+### en-US
+- Users can now input specific measurement times when logging weight data.  
+- Enhanced date recognition for improved accuracy.  
+- Optimized loading logic for the trends page, fixing crashes on iOS 26.  
+- Multiple photo selection is now allowed.  
+- Scanning will filter out already processed photos.  
+- The re-recognition process is now included in the resume scanning feature.  
+- The screen will stay on during the re-recognition process.  
+- Thumbnail logic has been improved for better performance.
+
 ## [1.0] - 2026-06-28
 
 ### zh-Hans
