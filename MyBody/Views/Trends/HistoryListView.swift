@@ -102,6 +102,12 @@ struct HistoryRow: View {
 
         init(id: UUID, data: Data?) {
             Task.detached { [weak self] in
+                // Prefer record.thumbnailData if present (fast)
+                if let tdata = data, let timg = UIImage(data: tdata) {
+                    await MainActor.run { self?.image = timg }
+                    return
+                }
+
                 let fm = FileManager.default
                 let caches = fm.urls(for: .cachesDirectory, in: .userDomainMask).first!
                 let dir = caches.appendingPathComponent("mybody_thumbnails", isDirectory: true)

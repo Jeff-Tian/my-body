@@ -41,6 +41,7 @@ final class InBodyRecord {
 
     // MARK: - Photo
     @Attribute(.externalStorage) var photoData: Data?
+    @Attribute(.externalStorage) var thumbnailData: Data?
     var photoAssetIdentifier: String?
 
     // MARK: - OCR provenance
@@ -78,6 +79,7 @@ final class InBodyRecord {
         segFatLeftLeg: Double? = nil,
         segFatRightLeg: Double? = nil,
         photoData: Data? = nil,
+        thumbnailData: Data? = nil,
         photoAssetIdentifier: String? = nil,
         ocrRawTextsJSON: Data? = nil,
         createdAt: Date = Date()
@@ -108,6 +110,7 @@ final class InBodyRecord {
         self.segFatLeftLeg = segFatLeftLeg
         self.segFatRightLeg = segFatRightLeg
         self.photoData = photoData
+        self.thumbnailData = thumbnailData
         self.photoAssetIdentifier = photoAssetIdentifier
         self.ocrRawTextsJSON = ocrRawTextsJSON
         self.createdAt = createdAt
