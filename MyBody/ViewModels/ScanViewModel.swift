@@ -91,6 +91,15 @@ final class ScanViewModel {
         scanProgress = 1.0
         isScanning = false
 
+        // 过滤掉已经在之前的扫描中处理过的照片，避免它们在确认界面中出现。
+        // iOS 不支持真正的"移动"（从 Library 移除），但我们可以从 UI 中隐藏它们。
+        let alreadyProcessedCount = scannedPhotos.count
+        scannedPhotos = filterAlreadyProcessed(scannedPhotos)
+        let filteredOut = alreadyProcessedCount - scannedPhotos.count
+        if filteredOut > 0 {
+            LoggerService.shared.log("[ScanViewModel] 过滤了 \(filteredOut) 张已处理照片")
+        }
+
         guard !scannedPhotos.isEmpty else { return }
 
         // 若本次是「识别阶段断点续传」（上次扫完但识别中断），直接跳过确认网格，
@@ -324,6 +333,18 @@ final class ScanViewModel {
         descriptor.fetchLimit = 1
         let count = (try? context.fetchCount(descriptor)) ?? 0
         return count > 0
+    }
+
+    /// 过滤掉之前已经处理过的照片（已有对应 InBodyRecord）。
+    ///
+    /// iOS Photos 框架不支持真正的"移动"照片（从 Library 中移除仅保留在自定义相册），
+    /// 所以已处理过的照片每次扫描仍会被 PHAsset.fetchAssets 返回。
+    /// 此方法在结果显示前过滤它们，避免用户看到已处理的照片出现在确认网格中。
+    private func filterAlreadyProcessed(_ photos: [ScannedPhoto]) -> [ScannedPhoto] {
+        guard let context = modelContext else { return photos }
+        return photos.filter { photo in
+            !recordExists(forAssetId: photo.asset.localIdentifier, in: context)
+        }
     }
 
     // MARK: - Re-parse existing report
