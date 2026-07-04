@@ -5,14 +5,10 @@ import PhotosUI
 struct HomeView: View {
     @Environment(\.modelContext) private var modelContext
     @State private var viewModel = HomeViewModel()
-    @State private var showImport = false
-    @State private var showSinglePicker = false
-    @State private var pickedItem: PhotosPickerItem?
-    @State private var pickedPHAsset: PHAsset?
-    @State private var importAsset: PHAsset?  // 用于 fullScreenCover 的预加载资产
+    @State private var showPhotoPicker = false
+    @State private var pickedItems: [PhotosPickerItem] = []
     @State private var showImportSheet = false  // 控制 fullScreenCover 显示
-    @State private var showSinglePhotoImport = false  // 驱动 fullScreenCover(isPresented:)，每次选择都触发
-    @State private var singlePhotoItem: SinglePhotoItem?  // 单张照片导入的 PHAsset（包装为 Identifiable 以驱动 fullScreenCover(item:)）
+    @State private var selectedPhotoItems: SelectedPhotoItems?  // 手动选择照片导入的 PHAsset
 
     var body: some View {
         NavigationStack {
@@ -53,15 +49,14 @@ struct HomeView: View {
                 // FAB
                 Menu {
                     Button {
-                        importAsset = nil  // 批量扫描：无预加载资产
                         showImportSheet = true
                     } label: {
                         Label("扫描相册", systemImage: "photo.on.rectangle.angled")
                     }
                     Button {
-                        showSinglePicker = true
+                        showPhotoPicker = true
                     } label: {
-                        Label("选择单张照片", systemImage: "photo")
+                        Label("手动选择照片", systemImage: "photo")
                     }
                 } label: {
                     Label("导入报告", systemImage: "plus")
@@ -83,53 +78,61 @@ struct HomeView: View {
                 viewModel.setup(context: modelContext)
             }
             .photosPicker(
-                isPresented: $showSinglePicker,
-                selection: $pickedItem,
+                isPresented: $showPhotoPicker,
+                selection: $pickedItems,
                 matching: .images,
                 photoLibrary: .shared()
             )
-            .onChange(of: pickedItem) { _, newItem in
-                LoggerService.shared.log("[HomeView.onChange] pickedItem changed")
-                guard let newItem, let id = newItem.itemIdentifier else {
-                    LoggerService.shared.log("[HomeView.onChange] pickedItem is nil, ignoring (user cancelled)")
+            .onChange(of: pickedItems) { _, newItems in
+                LoggerService.shared.log("[HomeView.onChange] pickedItems changed")
+                guard !newItems.isEmpty else {
+                    LoggerService.shared.log("[HomeView.onChange] pickedItems is empty, ignoring")
                     return
                 }
-                let fetch = PHAsset.fetchAssets(withLocalIdentifiers: [id], options: nil)
-                if let asset = fetch.firstObject {
-                    LoggerService.shared.log("[HomeView.onChange] singlePhotoItem set to \(asset.localIdentifier), opening single photo import")
-                    singlePhotoItem = SinglePhotoItem(asset: asset)
-                    showSinglePhotoImport = true  // 每次选择都手动触发打开
+                let ids = newItems.compactMap { $0.itemIdentifier }
+                guard !ids.isEmpty else {
+                    LoggerService.shared.log("[HomeView.onChange] pickedItems has no identifiers, ignoring")
+                    return
                 }
+                let fetch = PHAsset.fetchAssets(withLocalIdentifiers: ids, options: nil)
+                var fetchedAssetsById: [String: PHAsset] = [:]
+                for index in 0..<fetch.count {
+                    let asset = fetch.object(at: index)
+                    fetchedAssetsById[asset.localIdentifier] = asset
+                }
+                let assets = ids.compactMap { fetchedAssetsById[$0] }
+                guard !assets.isEmpty else {
+                    LoggerService.shared.log("[HomeView.onChange] no PHAsset found for picked items")
+                    return
+                }
+                LoggerService.shared.log("[HomeView.onChange] selectedPhotoItems set to \(assets.map({ $0.localIdentifier }).joined(separator: ",")), opening manual photo import")
+                selectedPhotoItems = SelectedPhotoItems(assets: assets)
             }
-            .fullScreenCover(item: $singlePhotoItem) { item in
+            .fullScreenCover(item: $selectedPhotoItems) { item in
                 // 注意：cover 内容必须是单一根视图。之前在 PhotoScanView 旁边放了一个
                 // OnAppearBlock 兄弟视图，导致 HomeView 因 SwiftData 变更重渲染时，
                 // ViewBuilder 的 TupleView 子节点被重新识别，从而把 PhotoScanView 连同
                 // 它的 @State viewModel 一起重建（batchFinished 被重置为 false），
                 // 表现为「重新识别」后弹窗被关闭、照片未移动。这里改为单一根视图，
                 // 并把 fetchRecords 放到关闭时（onDisappear）执行。
-                PhotoScanView(preloadedAsset: item.asset)
+                PhotoScanView(preloadedAssets: item.assets)
                     // 用稳定的 asset id 固定视图身份，避免 HomeView body 重新求值时
                     // SwiftUI 丢失 PhotoScanView 的 @State（包括 viewModel、弹窗布尔值），
                     // 否则「移动并退出」后弹窗不消失、scannedPhotos 被重置导致相册为空。
                     .id(item.id)
                     .onDisappear {
                         viewModel.fetchRecords()
-                        // 关闭时先重置布尔值，再延迟重置 pickedItem
-                        // 延迟重置确保下次选择同一张照片时 onChange 能正常触发
-                        singlePhotoItem = nil
-                        // 延迟到下一个 runloop 再重置 pickedItem，避免与当前关闭流程冲突
+                        selectedPhotoItems = nil
                         Task {
                             try? await Task.sleep(nanoseconds: 100_000_000) // 0.1 秒
-                            pickedItem = nil
+                            pickedItems = []
                         }
                     }
             }
             .fullScreenCover(isPresented: $showImportSheet) {
-                PhotoScanView(preloadedAsset: importAsset)
+                PhotoScanView()
                     .onDisappear {
                         viewModel.fetchRecords()
-                        importAsset = nil
                     }
             }
         }
@@ -138,9 +141,9 @@ struct HomeView: View {
 
 // MARK: - Helpers
 
-/// 包装单张导入的 PHAsset 为 Identifiable，用于驱动 `fullScreenCover(item:)`，
-/// 保证打开 cover 时 asset 一定非 nil（避免落入全相册扫描分支）。
-private struct SinglePhotoItem: Identifiable {
-    let asset: PHAsset
-    var id: String { asset.localIdentifier }
+/// 包装手动选择导入的 PHAsset 列表为 Identifiable，用于驱动 `fullScreenCover(item:)`。
+/// 保证打开 cover 时 assets 一定非 nil（避免落入全相册扫描分支）。
+private struct SelectedPhotoItems: Identifiable {
+    let assets: [PHAsset]
+    var id: String { assets.map(\.localIdentifier).joined(separator: "|") }
 }

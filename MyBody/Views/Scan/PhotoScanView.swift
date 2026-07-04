@@ -7,14 +7,14 @@ struct PhotoScanView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var viewModel = ScanViewModel()
 
-    /// 预加载的 PHAsset（单张照片导入时使用）。非 nil 时跳过相册扫描。
+    /// 预加载的 PHAsset 列表（手动选择照片导入时使用）。非空时跳过相册扫描。
     /// 用普通属性接收，在 onAppear 中设置到 viewModel 中。
-    fileprivate let preloadedAsset: PHAsset?
+    fileprivate let preloadedAssets: [PHAsset]
 
     /// 初始化器：传入预加载的 PHAsset 时，跳过相册扫描，进入确认网格。
-    init(preloadedAsset: PHAsset? = nil) {
-        self.preloadedAsset = preloadedAsset
-        LoggerService.shared.log("[PhotoScanView.init] preloadedAsset = \(preloadedAsset != nil) \(preloadedAsset?.localIdentifier ?? "nil")")
+    init(preloadedAssets: [PHAsset] = []) {
+        self.preloadedAssets = preloadedAssets
+        LoggerService.shared.log("[PhotoScanView.init] preloadedAssets = \(!preloadedAssets.isEmpty) \(preloadedAssets.map({ $0.localIdentifier }).joined(separator: ","))")
     }
 
     // MARK: - 批量「重新识别」交互状态
@@ -65,12 +65,11 @@ struct PhotoScanView: View {
                 }
             }
             .onAppear {
-                LoggerService.shared.log("[PhotoScanView.onAppear] preloadedAsset = \(preloadedAsset != nil)")
+                LoggerService.shared.log("[PhotoScanView.onAppear] preloadedAssets count = \(preloadedAssets.count)")
                 viewModel.setup(context: modelContext)
-                if let asset = preloadedAsset {
-                    LoggerService.shared.log("[PhotoScanView.onAppear] 单张导入模式")
-                    viewModel.preloadedAsset = asset
-                    Task { await viewModel.startSingleImport(from: asset) }
+                if !preloadedAssets.isEmpty {
+                    LoggerService.shared.log("[PhotoScanView.onAppear] 手动选择导入模式，assets = \(preloadedAssets.map({ $0.localIdentifier }).joined(separator: ","))")
+                    Task { await viewModel.startManualImport(from: preloadedAssets) }
                 } else {
                     LoggerService.shared.log("[PhotoScanView.onAppear] 批量扫描模式")
                     Task { await viewModel.startScan() }
@@ -239,8 +238,8 @@ struct PhotoScanView: View {
                     }
                 }
             } else if viewModel.scannedPhotos.isEmpty {
-                if viewModel.isSingleImport {
-                    // 单张导入：正在等待 startSingleImport 加载照片
+                if viewModel.isManualImport {
+                    // 手动选择导入：正在等待 startManualImport 加载照片
                     ProgressView()
                         .scaleEffect(1.2)
                     Text("正在加载照片…")

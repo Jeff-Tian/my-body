@@ -46,12 +46,12 @@ final class ScanViewModel {
     /// 不应改动断点状态）。
     private var isBatchScanContext = false
 
-    /// 单张照片导入：预加载的 PHAsset。非 nil 时跳过相册扫描。
-    internal var preloadedAsset: PHAsset?
+    /// 手动选择导入：预加载的 PHAsset 列表。非空时跳过相册扫描。
+    internal var preloadedAssets: [PHAsset] = []
 
-    /// 是否为单张照片导入模式（用于 UI 区分显示）。
-    var isSingleImport: Bool {
-        preloadedAsset != nil
+    /// 是否为手动选择导入模式（用于 UI 区分显示）。
+    var isManualImport: Bool {
+        !preloadedAssets.isEmpty
     }
 
     func setup(context: ModelContext) {
@@ -67,7 +67,7 @@ final class ScanViewModel {
         processedCount = 0
         stageMessage = ""
         scannedPhotos = []
-        preloadedAsset = nil
+        preloadedAssets = []
 
         // Mirror photoService counts into this view model
         progressObserver?.cancel()
@@ -116,23 +116,26 @@ final class ScanViewModel {
     /// 单张照片导入：将预加载的 PHAsset 放入 scannedPhotos，设置 showConfirmation = true，
     /// 让用户在确认网格中看到这张照片（默认选中），点击「开始识别」后进入解析流程。
     /// 这样单张导入和批量扫描走完全相同的 UI 和逻辑。
-    func startSingleImport(from asset: PHAsset) async {
-        LoggerService.shared.log("[ScanViewModel.startSingleImport] 被调用, asset = \(asset.localIdentifier)")
+    func startManualImport(from assets: [PHAsset]) async {
+        LoggerService.shared.log("[ScanViewModel.startManualImport] 被调用, asset count = \(assets.count)")
         reset()
-        preloadedAsset = asset
+        preloadedAssets = assets
         isBatchScanContext = false
 
-        LoggerService.shared.log("[ScanViewModel.startSingleImport] 开始加载缩略图")
-        let thumb = await photoService.loadFullImage(for: asset)
-        LoggerService.shared.log("[ScanViewModel.startSingleImport] 缩略图加载完成, thumb != nil = \(thumb != nil)")
-        
-        var photo = ScannedPhoto(asset: asset, thumbnail: thumb)
-        photo.isSelected = true
-        scannedPhotos = [photo]
-        totalCount = 1
+        LoggerService.shared.log("[ScanViewModel.startManualImport] 开始加载缩略图")
+        var photos: [ScannedPhoto] = []
+        for asset in assets {
+            let thumb = await photoService.loadFullImage(for: asset)
+            var photo = ScannedPhoto(asset: asset, thumbnail: thumb)
+            photo.isSelected = true
+            photos.append(photo)
+        }
+        LoggerService.shared.log("[ScanViewModel.startManualImport] 缩略图加载完成, loaded count = \(photos.count)")
+        scannedPhotos = photos
+        totalCount = photos.count
         showConfirmation = true
-        
-        LoggerService.shared.log("[ScanViewModel.startSingleImport] 完成, showConfirmation = \(showConfirmation), scannedPhotos.count = \(scannedPhotos.count)")
+
+        LoggerService.shared.log("[ScanViewModel.startManualImport] 完成, showConfirmation = \(showConfirmation), scannedPhotos.count = \(scannedPhotos.count)")
     }
 
     func toggleSelection(for photo: ScannedPhoto) {
@@ -320,7 +323,7 @@ final class ScanViewModel {
         reparseIndex = 0
         reparseTotal = 0
         isBatchScanContext = false
-        preloadedAsset = nil
+        preloadedAssets = []
         // 用户手动复位，丢弃可能残留的重新识别断点。
         BackgroundActivityManager.clearReparseCheckpoint()
     }
