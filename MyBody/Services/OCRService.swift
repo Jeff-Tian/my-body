@@ -824,25 +824,76 @@ final class OCRService: Sendable {
 
     // MARK: - Extraction Helpers
 
+    /// 日期关键词（中英文），用于判断某个匹配是否靠近"日期"标签。
+    private let dateLabelKeywords: [String] = [
+        "日期", "Date", "测试日期", "Test Date", "检查日期", "报告日期",
+        "测量日期", "Measurement Date", "Exam Date", "Report Date"
+    ]
+
     private func extractDate(from text: String) -> Date? {
         let patterns = [
             "\\d{4}[\\./\\-]\\d{1,2}[\\./\\-]\\d{1,2}",
             "\\d{4}年\\d{1,2}月\\d{1,2}日"
         ]
+        let reasonableYearRange = 2000...2100
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy-M-d"
+
         for pattern in patterns {
-            if let range = text.range(of: pattern, options: .regularExpression) {
-                let dateStr = String(text[range])
+            guard let regex = try? NSRegularExpression(pattern: pattern) else { continue }
+            let nsRange = NSRange(text.startIndex..., in: text)
+            let matches = regex.matches(in: text, range: nsRange)
+
+            let candidates: [(date: Date, nsRange: NSRange)] = matches.compactMap { match in
+                guard let range = Range(match.range, in: text) else { return nil }
+                let raw = String(text[range])
+                let dateStr = raw
                     .replacingOccurrences(of: "年", with: "-")
                     .replacingOccurrences(of: "月", with: "-")
                     .replacingOccurrences(of: "日", with: "")
                     .replacingOccurrences(of: "/", with: "-")
                     .replacingOccurrences(of: ".", with: "-")
-                let formatter = DateFormatter()
-                formatter.dateFormat = "yyyy-M-d"
-                if let date = formatter.date(from: dateStr) { return date }
+                guard let date = formatter.date(from: dateStr) else { return nil }
+                return (date, match.range)
+            }
+            // 筛选年份合理的候选
+            let valid = candidates.filter { reasonableYearRange ~= year(from: $0.date) }
+            guard !valid.isEmpty else { continue }
+
+            // 1) 优先选附近有关键词"日期"/"Date"等的匹配
+            let textNS = text as NSString
+            let keywordScored = valid.map { candidate -> (date: Date, score: Int) in
+                let matchLoc = candidate.nsRange.location
+                // 往前看 60 个字符，往后看 20 个字符，看是否有关键词
+                let searchStart = max(0, matchLoc - 60)
+                let searchEnd = min(textNS.length, matchLoc + candidate.nsRange.length + 20)
+                let surrounding = textNS.substring(with: NSRange(location: searchStart, length: searchEnd - searchStart))
+                let hasKeyword = dateLabelKeywords.contains { surrounding.localizedCaseInsensitiveContains($0) }
+                return (candidate.date, hasKeyword ? 1 : 0)
+            }
+            let bestHasKeyword = keywordScored.contains(where: { $0.score == 1 })
+            if bestHasKeyword {
+                // 多个有关键词的候选中选最接近今天的
+                let today = Date()
+                if let best = keywordScored
+                    .filter({ $0.score == 1 })
+                    .min(by: { abs($0.date.timeIntervalSince(today)) < abs($1.date.timeIntervalSince(today)) }) {
+                    return best.date
+                }
+            }
+
+            // 2) 没有关键词匹配时，退回到选最接近今天的
+            let today = Date()
+            if let best = valid.min(by: { abs($0.date.timeIntervalSince(today)) < abs($1.date.timeIntervalSince(today)) }) {
+                return best.date
             }
         }
         return nil
+    }
+
+    /// 提取 Date 的年份，用于合理性校验。农历/历法无关，仅比较公历年份。
+    private func year(from date: Date) -> Int {
+        Calendar(identifier: .gregorian).component(.year, from: date)
     }
 
     private func extractTime(from text: String) -> String? {
