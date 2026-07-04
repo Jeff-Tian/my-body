@@ -143,4 +143,23 @@ final class InBodyRecord {
         }
         return formatter.string(from: scanDate)
     }
+
+    /// 将 `scanDate`（仅日期部分）与 `scanTime`（如 "14:30"）合并为完整 `Date`。
+    /// 若 `scanTime` 为 nil 或无法解析，则回退到 `scanDate`（时间部分为 00:00）。
+    var dateTimeForHealthKit: Date {
+        guard let time = scanTime else { return scanDate }
+        let calendar = Calendar.current
+        let dateComponents = calendar.dateComponents([.year, .month, .day], from: scanDate)
+        // scanTime 格式可能是 "HH:mm" 或 "HH:mm:ss"
+        let parts = time.split(separator: ":").compactMap { Int($0) }
+        guard parts.count >= 2 else { return scanDate }
+        let hour = min(max(parts[0], 0), 23)
+        let minute = min(max(parts[1], 0), 59)
+        let second = parts.count >= 3 ? min(max(parts[2], 0), 59) : 0
+        var combined = dateComponents
+        combined.hour = hour
+        combined.minute = minute
+        combined.second = second
+        return calendar.date(from: combined) ?? scanDate
+    }
 }

@@ -283,7 +283,7 @@ final class ScanViewModel {
             // 带 SyncIdentifier(record.id)，重复扫描同一张相册照片不会产生重复 HK 样本。
             if UserDefaults.standard.bool(forKey: "syncWeightToHealth"),
                let weight = record.weight {
-                let date = record.scanDate
+                let date = record.dateTimeForHealthKit
                 let recordID = record.id
                 Task.detached {
                     try? await HealthKitService.shared.saveWeight(weight, date: date, recordID: recordID)

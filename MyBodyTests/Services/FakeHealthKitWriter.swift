@@ -31,8 +31,17 @@ final class FakeHealthKitWriter: HealthKitWriting, @unchecked Sendable {
     var onRequestAuthorization: (() -> Void)?
 
     /// `recordID`s pretended to already exist in HealthKit. Counted as
-    /// `skippedDuplicate` in `writeWeightSamples` results.
+    /// `skippedDuplicate` in `writeWeightSamples` results when the stored
+    /// version is >= 2. For finer control tests may populate
+    /// `preExistingRecordVersions` instead.
     var preExistingRecordIDs: Set<UUID> = []
+
+    /// Optional explicit existing SyncVersion per recordID. If present,
+    /// the fake will treat that record as already written with the given
+    /// version. If absent but `preExistingRecordIDs` contains the id, the
+    /// fake will conservatively treat it as version 2 to preserve legacy
+    /// test behavior (pre-existing → skippedDuplicate).
+    var preExistingRecordVersions: [UUID: Int] = [:]
 
     /// `recordID`s that should fail at save time. Counted as `failed` in
     /// `writeWeightSamples` results; throw from `saveWeight(_:date:recordID:)`.
@@ -105,11 +114,26 @@ final class FakeHealthKitWriter: HealthKitWriting, @unchecked Sendable {
         var result = HealthKitWriteResult()
         result.skippedInvalid = parts.skippedInvalid.count
 
-        // 4) Categorize remaining writables: pre-existing → skippedDuplicate,
-        //    failing → failed, else → written.
+        // 4) Categorize remaining writables: consult preExistingRecordVersions
+        //    to decide whether to skip (version >=2), mark updated (version <2),
+        //    or write new. `preExistingRecordIDs` remains as a legacy convenience
+        //    for existing tests and is interpreted as version 2 when no explicit
+        //    version map is provided.
         for record in parts.writable {
-            if preExistingRecordIDs.contains(record.id) {
-                result.skippedDuplicate += 1
+            let existingVersion: Int? = {
+                if let v = preExistingRecordVersions[record.id] { return v }
+                if preExistingRecordIDs.contains(record.id) { return 2 }
+                return nil
+            }()
+
+            if let v = existingVersion {
+                if v >= 2 {
+                    result.skippedDuplicate += 1
+                } else {
+                    // existing but older version -> will be updated
+                    result.updated += 1
+                    result.written += 1
+                }
             } else if failingRecordIDs.contains(record.id) {
                 result.failed.append((recordID: record.id, error: saveError))
             } else {

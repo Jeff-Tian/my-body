@@ -99,7 +99,7 @@ final class HealthKitService: HealthKitWriting {
         ]
         if let sid = syncIdentifier {
             metadata[HKMetadataKeySyncIdentifier] = sid
-            metadata[HKMetadataKeySyncVersion] = 1
+            metadata[HKMetadataKeySyncVersion] = 2
         }
         let sample = HKQuantitySample(
             type: bodyMass,
@@ -144,7 +144,7 @@ final class HealthKitService: HealthKitWriting {
         result.skippedInvalid = parts.skippedInvalid.count
         let candidates: [Candidate] = parts.writable.compactMap { record in
             guard let w = record.weight else { return nil }
-            return Candidate(id: record.id, weight: w, date: record.scanDate)
+            return Candidate(id: record.id, weight: w, date: record.dateTimeForHealthKit)
         }
 
         // 2) Pre-flight 授权：一次性 prompt，避免循环里多次询问。
@@ -166,26 +166,33 @@ final class HealthKitService: HealthKitWriting {
         guard !candidates.isEmpty else { return result }
 
         // 3) 查询已写入：只看本 app 写入的样本，匹配 SyncIdentifier。
+        //    同时记录已有样本的 SyncVersion，用于区分「新增」和「更新（替换旧版本）」。
         let candidateIDs = Set(candidates.map { $0.id.uuidString })
-        let existingIDs = await queryExistingSyncIdentifiers(
+        let existingVersions = await queryExistingSyncIdentifiersAndVersions(
             type: bodyMass,
             among: candidateIDs
         )
 
         // 4) 构造样本并批量保存
+        //    即使已有同 SyncIdentifier 的样本也照常写入（SyncVersion=2 会替换旧 v1），
+        //    这样之前只写了日期（00:00:00）的旧样本会被带正确时间的新样本替换。
         var toSave: [HKQuantitySample] = []
         var sampleToRecordID: [ObjectIdentifier: UUID] = [:]
         for c in candidates {
             let sid = c.id.uuidString
-            if existingIDs.contains(sid) {
+            if let existingVersion = existingVersions[sid], existingVersion >= 2 {
+                // 已有 v2+ 样本，无需重复写入
                 result.skippedDuplicate += 1
                 continue
+            }
+            if existingVersions[sid] != nil {
+                result.updated += 1
             }
             let quantity = HKQuantity(unit: .gramUnit(with: .kilo), doubleValue: c.weight)
             let metadata: [String: Any] = [
                 HKMetadataKeyWasUserEntered: false,
                 HKMetadataKeySyncIdentifier: sid,
-                HKMetadataKeySyncVersion: 1
+                HKMetadataKeySyncVersion: 2
             ]
             let sample = HKQuantitySample(
                 type: bodyMass,
@@ -220,12 +227,12 @@ final class HealthKitService: HealthKitWriting {
         return result
     }
 
-    /// 查询当前 source 已写入的样本里，SyncIdentifier 落在 `wanted` 集合的子集。
-    /// 用于批量写入前判断哪些 record 已经写过。返回的 ID 字符串集合即 `record.id.uuidString`。
-    private func queryExistingSyncIdentifiers(
+    /// 查询当前 source 已写入的样本里，SyncIdentifier 落在 `wanted` 集合的子集，
+    /// 同时返回每个已有样本的 SyncVersion，用于判断是否需要更新（v1→v2）。
+    private func queryExistingSyncIdentifiersAndVersions(
         type: HKQuantityType,
         among wanted: Set<String>
-    ) async -> Set<String> {
+    ) async -> [String: Int] {
         // 仅查询本 app 自己写入的样本，避免误把其它 app 的体重当成已存在。
         let sourcePredicate = HKQuery.predicateForObjects(from: HKSource.default())
 
@@ -237,14 +244,16 @@ final class HealthKitService: HealthKitWriting {
                 sortDescriptors: nil
             ) { _, samples, _ in
                 guard let samples = samples else {
-                    continuation.resume(returning: [])
+                    continuation.resume(returning: [:])
                     return
                 }
-                var found: Set<String> = []
+                var found: [String: Int] = [:]
                 for sample in samples {
                     if let sid = sample.metadata?[HKMetadataKeySyncIdentifier] as? String,
                        wanted.contains(sid) {
-                        found.insert(sid)
+                        let version = sample.metadata?[HKMetadataKeySyncVersion] as? Int ?? 1
+                        // 同一 SyncIdentifier 可能有多条（不同 version），保留最高版本
+                        found[sid] = max(found[sid] ?? 0, version)
                     }
                 }
                 continuation.resume(returning: found)
@@ -284,12 +293,14 @@ struct HealthKitWriteResult: Sendable {
     var written: Int = 0
     /// 因 `weight == nil` / `<= 0` / 未来日期被跳过。
     var skippedInvalid: Int = 0
-    /// 已写入过同一 `record.id`（按 SyncIdentifier 判定），本次跳过。
+    /// 已写入过同一 `record.id` 且 SyncVersion ≥ 2（按 SyncIdentifier 判定），本次跳过。
     var skippedDuplicate: Int = 0
+    /// 之前已写入 v1（时间 00:00:00），本次用 v2（带正确时间）替换更新。
+    var updated: Int = 0
     /// 每条样本级失败的 (record.id, error) 列表。预检失败不会进这里（会抛错）。
     var failed: [(recordID: UUID, error: Error)] = []
 
-    var totalProcessed: Int { written + skippedInvalid + skippedDuplicate + failed.count }
+    var totalProcessed: Int { written + skippedInvalid + skippedDuplicate + updated + failed.count }
     var failedCount: Int { failed.count }
 }
 

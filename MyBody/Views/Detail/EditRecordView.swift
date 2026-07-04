@@ -114,7 +114,7 @@ struct EditRecordView: View {
     private func syncWeightToHealthIfEnabled() {
         guard UserDefaults.standard.bool(forKey: "syncWeightToHealth"),
               let weight = record.weight else { return }
-        let date = record.scanDate
+        let date = record.dateTimeForHealthKit
         let recordID = record.id
         Task.detached {
             try? await HealthKitService.shared.saveWeight(weight, date: date, recordID: recordID)
