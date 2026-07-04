@@ -2,6 +2,7 @@ import Foundation
 import SwiftData
 import SwiftUI
 import Photos
+import UIKit
 
 @MainActor
 @Observable
@@ -137,7 +138,16 @@ final class ScanViewModel {
 
     func parseNextPhoto() async {
         LoggerService.shared.log("[ScanViewModel.parseNextPhoto] 被调用, selectedPhotos.count = \(selectedPhotos.count), currentParseIndex = \(currentParseIndex)")
-        
+
+        // 批量解析（OCR + 写库）可能持续数分钟。
+        // 保持屏幕常亮，避免锁屏后系统挂起/终止 app 导致整批前功尽弃。
+        // 该方法会递归调用自己，每层 defer 独立保存/恢复原值，因此嵌套安全。
+        let previousIdleTimerDisabled = UIApplication.shared.isIdleTimerDisabled
+        UIApplication.shared.isIdleTimerDisabled = true
+        defer {
+            UIApplication.shared.isIdleTimerDisabled = previousIdleTimerDisabled
+        }
+
         let selected = selectedPhotos
         guard currentParseIndex < selected.count else {
             LoggerService.shared.log("[ScanViewModel.parseNextPhoto] 没有更多照片需要处理, 调用 finishBatch")
@@ -453,6 +463,15 @@ final class ScanViewModel {
     @MainActor
     func reparseDuplicateRecords() async -> (succeeded: Int, failed: Int, errors: [(assetId: String, error: Error)]) {
         LoggerService.shared.log("[ScanViewModel.reparseDuplicateRecords] 被调用, duplicateAssetIds.count = \(duplicateAssetIds.count)")
+
+        // 批量「重新识别」会逐张重新跑 OCR，可能持续数分钟。
+        // 保持屏幕常亮，避免锁屏后 app 被挂起/终止导致重跑中断、需从头开始。
+        let previousIdleTimerDisabled = UIApplication.shared.isIdleTimerDisabled
+        UIApplication.shared.isIdleTimerDisabled = true
+        defer {
+            UIApplication.shared.isIdleTimerDisabled = previousIdleTimerDisabled
+        }
+
         guard let context = modelContext else {
             LoggerService.shared.log("[ScanViewModel.reparseDuplicateRecords] modelContext 为 nil")
             return (0, 0, [])
@@ -512,6 +531,14 @@ final class ScanViewModel {
     /// - Returns: 成功移动的照片数量（0 表示没有可移动的照片）。
     @discardableResult
     func moveDetectedPhotosToShenjiAlbum() async -> Int {
+        // 移动照片到「身记」相册需要 Photos 写入权限和 iCloud 同步，
+        // 大批量时也可能持续较久。保持屏幕常亮，避免中途锁屏导致失败。
+        let previousIdleTimerDisabled = UIApplication.shared.isIdleTimerDisabled
+        UIApplication.shared.isIdleTimerDisabled = true
+        defer {
+            UIApplication.shared.isIdleTimerDisabled = previousIdleTimerDisabled
+        }
+
         guard !scannedPhotos.isEmpty else {
             LoggerService.shared.log("[身记相册] 没有可移动的照片")
             return 0
