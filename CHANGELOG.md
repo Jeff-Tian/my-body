@@ -1,5 +1,15 @@
 # Changelog
 
+## [1.0] - 2026-07-12
+
+### zh-Hans
+- 在关于页面新增检查更新按钮。  
+- 更新了发布内容。
+
+### en-US
+- Added a "Check for Updates" button in the About page.  
+- Updated release notes for clarity.
+
 ## [1.0] - 2026-07-04
 
 ### zh-Hans
