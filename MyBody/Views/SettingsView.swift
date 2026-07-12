@@ -21,6 +21,12 @@ struct SettingsView: View {
         Bundle.main.infoDictionary?["GitCommitHash"] as? String ?? "-"
     }
 
+    @StateObject private var versionVM: VersionCheckViewModel
+
+    init() {
+        _versionVM = StateObject(wrappedValue: VersionCheckViewModel(currentVersion: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "-", service: VersionCheckService()))
+    }
+
     var body: some View {
         NavigationStack {
             Form {
@@ -62,6 +68,35 @@ struct SettingsView: View {
                         Spacer()
                         Text("\(appVersion) (\(buildNumber))")
                             .foregroundStyle(.secondary)
+                    }
+                    // App Store version check row
+                    HStack {
+                        Text("检查更新")
+                        Spacer()
+                        switch versionVM.state {
+                        case .idle:
+                            Text("未知")
+                                .foregroundStyle(.secondary)
+                        case .checking:
+                            ProgressView()
+                        case .upToDate(let latestVersion):
+                            Text("最新：\(latestVersion)")
+                                .foregroundStyle(.secondary)
+                        case .updateAvailable(let info):
+                            Button("更新 (\(info.latestVersion))") {
+                                Task {
+                                    if let url = versionVM.updateURL {
+                                        await MainActor.run {
+                                            UIApplication.shared.open(url)
+                                        }
+                                    }
+                                }
+                            }
+                            .buttonStyle(.borderedProminent)
+                        case .failed(let message):
+                            Text(message)
+                                .foregroundStyle(.secondary)
+                        }
                     }
                     HStack {
                         Text("提交")
@@ -123,6 +158,9 @@ struct SettingsView: View {
                     Text("关于")
                 } footer: {
                     Text("身记不会上传任何健康数据，所有信息仅保存在你的设备上。")
+                }
+                .task {
+                    await versionVM.checkForUpdates()
                 }
             }
             .navigationTitle("设置")
