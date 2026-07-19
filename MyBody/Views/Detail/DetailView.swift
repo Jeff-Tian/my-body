@@ -247,6 +247,24 @@ struct DetailView: View {
         .fullScreenCover(isPresented: $showFullPhoto) {
             FullPhotoView(photoData: record.photoData)
         }
+        // 回填拍摄时间：若记录有相册标识但缺少 photoCaptureDate，从 PHAsset 读取 EXIF 并持久化
+        .task {
+            guard record.photoCaptureDate == nil,
+                  let assetId = record.photoAssetIdentifier,
+                  !assetId.isEmpty else { return }
+            let asset = PHAsset.fetchAssets(withLocalIdentifiers: [assetId], options: nil).firstObject
+            guard let asset else { return }
+            // 在后台线程读取 EXIF，避免阻塞主线程
+            let captureDate = await Task.detached {
+                asset.exifCaptureDate
+            }.value
+            if let captureDate {
+                await MainActor.run {
+                    record.photoCaptureDate = captureDate
+                    try? modelContext.save()
+                }
+            }
+        }
     }
 
     private var scrollContent: some View {
@@ -291,6 +309,13 @@ struct DetailView: View {
                 Text(record.formattedDateTime)
                     .font(.subheadline)
                     .foregroundColor(.secondary)
+
+                // Photo capture time (from EXIF)
+                if let captureDate = record.formattedPhotoCaptureDate {
+                    Label(captureDate, systemImage: "camera.fill")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
 
                 // Body Composition
                 detailSection("身体成分", icon: "figure.stand") {

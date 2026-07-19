@@ -1,4 +1,7 @@
 import SwiftUI
+import Photos
+import ImageIO
+import MobileCoreServices
 
 extension Color {
     static let appGreen = Color(red: 46/255, green: 204/255, blue: 113/255)
@@ -36,5 +39,35 @@ extension Date {
         let f = DateFormatter()
         f.dateFormat = "yyyy年M月d日"
         return f.string(from: self)
+    }
+}
+
+extension PHAsset {
+    /// 从 PHAsset 的 EXIF 元数据中提取拍摄时间（`DateTimeOriginal`）。
+    /// 若无法获取，返回 nil。
+    var exifCaptureDate: Date? {
+        let semaphore = DispatchSemaphore(value: 0)
+        var result: Date?
+
+        PHImageManager.default().requestImageData(
+            for: self,
+            options: nil
+        ) { data, _, _, _ in
+            defer { semaphore.signal() }
+            guard let data = data,
+                  let source = CGImageSourceCreateWithData(data as CFData, nil),
+                  let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+                  let exif = properties[kCGImagePropertyExifDictionary] as? [CFString: Any],
+                  let dateTimeString = exif[kCGImagePropertyExifDateTimeOriginal] as? String else {
+                return
+            }
+            let formatter = DateFormatter()
+            formatter.dateFormat = "yyyy:MM:dd HH:mm:ss"
+            result = formatter.date(from: dateTimeString)
+        }
+
+        // 同步等待结果（在后台线程调用，不会阻塞主线程）
+        semaphore.wait()
+        return result
     }
 }

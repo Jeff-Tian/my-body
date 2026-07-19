@@ -43,6 +43,8 @@ final class InBodyRecord {
     @Attribute(.externalStorage) var photoData: Data?
     @Attribute(.externalStorage) var thumbnailData: Data?
     var photoAssetIdentifier: String?
+    /// 照片拍摄时间，从 PHAsset 的 EXIF 元数据中提取并持久化。
+    var photoCaptureDate: Date?
 
     // MARK: - OCR provenance
     /// 解析时每个字段命中的 OCR 原始 box 文本，JSON 编码的 `[字段名: 原始文本]`。
@@ -81,6 +83,7 @@ final class InBodyRecord {
         photoData: Data? = nil,
         thumbnailData: Data? = nil,
         photoAssetIdentifier: String? = nil,
+        photoCaptureDate: Date? = nil,
         ocrRawTextsJSON: Data? = nil,
         createdAt: Date = Date()
     ) {
@@ -112,6 +115,7 @@ final class InBodyRecord {
         self.photoData = photoData
         self.thumbnailData = thumbnailData
         self.photoAssetIdentifier = photoAssetIdentifier
+        self.photoCaptureDate = photoCaptureDate
         self.ocrRawTextsJSON = ocrRawTextsJSON
         self.createdAt = createdAt
     }
@@ -161,5 +165,13 @@ final class InBodyRecord {
         combined.minute = minute
         combined.second = second
         return calendar.date(from: combined) ?? scanDate
+    }
+
+    /// 拍摄时间的友好显示字符串（如 "2025-03-15 14:30:01"）。
+    var formattedPhotoCaptureDate: String? {
+        guard let date = photoCaptureDate else { return nil }
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        return formatter.string(from: date)
     }
 }

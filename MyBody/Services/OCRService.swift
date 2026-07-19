@@ -37,7 +37,7 @@ final class OCRService: Sendable {
         /// 用于把 "OCR 看到了什么" 写入 `InBodyRecord`，再在用户修正时反馈给 `OCRCorrection`。
         var rawTexts: [String: String] = [:]
 
-        func toRecord(photoData: Data?, assetIdentifier: String?) -> InBodyRecord {
+        func toRecord(photoData: Data?, assetIdentifier: String?, photoCaptureDate: Date? = nil) -> InBodyRecord {
             let rawJSON = try? JSONEncoder().encode(rawTexts)
             return InBodyRecord(
                 scanDate: scanDate ?? Date(),
@@ -66,6 +66,7 @@ final class OCRService: Sendable {
                 segFatRightLeg: segFatRightLeg,
                 photoData: photoData,
                 photoAssetIdentifier: assetIdentifier,
+                photoCaptureDate: photoCaptureDate,
                 ocrRawTextsJSON: rawJSON
             )
         }

@@ -257,9 +257,11 @@ final class ScanViewModel {
         // 自动保存：把照片数据一起存下来，以便日后核对。
         if let context = modelContext {
             let photoData = image?.jpegData(compressionQuality: 0.7)
+            let captureDate = photo.asset.exifCaptureDate
             let record = finalReport.toRecord(
                 photoData: photoData,
-                assetIdentifier: photo.asset.localIdentifier
+                assetIdentifier: photo.asset.localIdentifier,
+                photoCaptureDate: captureDate
             )
             context.insert(record)
             try? context.save()
