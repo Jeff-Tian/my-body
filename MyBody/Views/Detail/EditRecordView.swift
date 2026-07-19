@@ -1,5 +1,6 @@
 import SwiftUI
 import SwiftData
+import Photos
 
 struct EditRecordView: View {
     @Environment(\.dismiss) private var dismiss
@@ -8,6 +9,14 @@ struct EditRecordView: View {
     @State private var showFullPhoto = false
     /// 打开页面时的字段快照，用于保存时与当前值 diff，把用户修改回灌给 `OCRCorrection`。
     @State private var initialSnapshot: [String: Double] = [:]
+    /// 用拍摄时间覆盖时的加载状态
+    @State private var isOverwritingWithCaptureDate = false
+    /// 覆盖结果提示
+    @State private var overwriteMessage: String?
+    /// 打开页面时的原始值快照（用于取消时恢复）
+    @State private var originalScanDate: Date = Date()
+    @State private var originalScanTime: String? = nil
+    @State private var originalPhotoData: Data? = nil
 
     var body: some View {
         NavigationStack {
@@ -39,7 +48,70 @@ struct EditRecordView: View {
                 }
 
                 Section("基本信息") {
-                    DatePicker("测量日期", selection: $record.scanDate, displayedComponents: .date)
+                    DatePicker("报告显示日期", selection: $record.scanDate, displayedComponents: .date)
+                    TextField("报告时间", text: Binding(
+                        get: { record.scanTime ?? "" },
+                        set: { record.scanTime = $0.isEmpty ? nil : $0 }
+                    ))
+                        .keyboardType(.numbersAndPunctuation)
+                        .multilineTextAlignment(.trailing)
+                        .frame(width: 100)
+                        .help("格式: HH:mm:ss")
+
+                    // 拍摄时间（只读显示）
+                    if let captureDate = record.photoCaptureDate {
+                        let calendar = Calendar.current
+                        let dateComponents = calendar.dateComponents([.year, .month, .day], from: captureDate)
+                        let timeComponents = calendar.dateComponents([.hour, .minute, .second], from: captureDate)
+                        let captureDateStr = String(format: "%04d-%02d-%02d",
+                            dateComponents.year ?? 0,
+                            dateComponents.month ?? 0,
+                            dateComponents.day ?? 0)
+                        let captureTimeStr = String(format: "%02d:%02d:%02d",
+                            timeComponents.hour ?? 0,
+                            timeComponents.minute ?? 0,
+                            timeComponents.second ?? 0)
+
+                        HStack {
+                            Text("报告拍摄日期")
+                            Spacer()
+                            Text(captureDateStr)
+                                .foregroundColor(.secondary)
+                        }
+                        HStack {
+                            Text("拍摄时间")
+                            Spacer()
+                            Text(captureTimeStr)
+                                .foregroundColor(.secondary)
+                        }
+                    }
+
+                    // 用拍摄时间覆盖报告日期/时间 + 同步照片
+                    if record.photoCaptureDate != nil || (record.photoAssetIdentifier?.isEmpty == false) {
+                        Button {
+                            Task { await overwriteWithCaptureDate() }
+                        } label: {
+                            HStack {
+                                Text("用拍摄时间覆盖")
+                                Spacer()
+                                if isOverwritingWithCaptureDate {
+                                    ProgressView()
+                                } else {
+                                    Image(systemName: "camera.fill")
+                                        .foregroundColor(.secondary)
+                                }
+                            }
+                        }
+                        .disabled(isOverwritingWithCaptureDate)
+                        .foregroundColor(.accentColor)
+
+                        // 显示覆盖结果提示
+                        if let msg = overwriteMessage {
+                            Text(msg)
+                                .font(.caption)
+                                .foregroundColor(msg.contains("失败") ? .red : .blue)
+                        }
+                    }
                 }
 
                 Section("身体成分") {
@@ -83,7 +155,14 @@ struct EditRecordView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") { dismiss() }
+                    Button("取消") {
+                        // 取消时恢复原始值
+                        record.scanDate = originalScanDate
+                        record.scanTime = originalScanTime
+                        record.photoData = originalPhotoData
+                        record.thumbnailData = nil
+                        dismiss()
+                    }
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("保存") {
@@ -98,7 +177,13 @@ struct EditRecordView: View {
             .fullScreenCover(isPresented: $showFullPhoto) {
                 FullPhotoView(photoData: record.photoData)
             }
-            .onAppear { captureSnapshot() }
+            .onAppear {
+                captureSnapshot()
+                // 保存原始值用于取消恢复
+                originalScanDate = record.scanDate
+                originalScanTime = record.scanTime
+                originalPhotoData = record.photoData
+            }
         }
     }
 
@@ -177,5 +262,57 @@ struct EditRecordView: View {
                 .multilineTextAlignment(.trailing)
                 .frame(width: 100)
         }
+    }
+
+    /// 用拍摄时间覆盖报告日期/时间，同时从 PHAsset 回填照片。
+    private func overwriteWithCaptureDate() async {
+        isOverwritingWithCaptureDate = true
+        defer { isOverwritingWithCaptureDate = false }
+
+        // 1. 确定拍摄时间：优先用已持久化的 photoCaptureDate，否则从 PHAsset 读取 EXIF
+        var captureDate: Date? = record.photoCaptureDate
+        if captureDate == nil,
+           let assetId = record.photoAssetIdentifier,
+           !assetId.isEmpty {
+            let asset = PHAsset.fetchAssets(withLocalIdentifiers: [assetId], options: nil).firstObject
+            captureDate = await Task.detached {
+                asset?.exifCaptureDate
+            }.value
+        }
+
+        guard let captureDate else {
+            overwriteMessage = "无法获取拍摄时间"
+            return
+        }
+
+        // 2. 用拍摄时间覆盖 scanDate 和 scanTime
+        let calendar = Calendar.current
+        let dateComponents = calendar.dateComponents([.year, .month, .day], from: captureDate)
+        let timeComponents = calendar.dateComponents([.hour, .minute, .second], from: captureDate)
+
+        record.scanDate = calendar.date(from: dateComponents) ?? captureDate
+        record.scanTime = String(format: "%02d:%02d:%02d", timeComponents.hour ?? 0, timeComponents.minute ?? 0, timeComponents.second ?? 0)
+
+        // 3. 从 PHAsset 回填照片（如果 photoData 缺失）
+        if record.photoData == nil,
+           let assetId = record.photoAssetIdentifier,
+           !assetId.isEmpty {
+            let asset = PHAsset.fetchAssets(withLocalIdentifiers: [assetId], options: nil).firstObject
+            if let asset {
+                let imageData = await Task.detached {
+                    asset.fullImageData()
+                }.value
+                if let imageData {
+                    record.photoData = imageData
+                    // 同时生成缩略图
+                    if let uiImage = UIImage(data: imageData) {
+                        record.thumbnailData = uiImage.jpegData(compressionQuality: 0.3)
+                    }
+                }
+            }
+        }
+
+        // 注意：不在此处持久化，由用户点击「保存」时统一保存
+        overwriteMessage = "已更新（未保存），请点击「保存」确认"
     }
 }

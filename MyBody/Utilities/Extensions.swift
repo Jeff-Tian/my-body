@@ -70,4 +70,27 @@ extension PHAsset {
         semaphore.wait()
         return result
     }
+
+    /// 从 PHAsset 获取完整图片数据（允许 iCloud 下载），用于回填 photoData。
+    /// 在后台线程调用，返回 UIImage 的 JPEG 数据。
+    func fullImageData() -> Data? {
+        let semaphore = DispatchSemaphore(value: 0)
+        var result: Data?
+
+        let options = PHImageRequestOptions()
+        options.deliveryMode = .highQualityFormat
+        options.isSynchronous = true
+        options.isNetworkAccessAllowed = true
+
+        PHImageManager.default().requestImageData(
+            for: self,
+            options: options
+        ) { data, _, _, _ in
+            result = data
+            semaphore.signal()
+        }
+
+        semaphore.wait()
+        return result
+    }
 }
