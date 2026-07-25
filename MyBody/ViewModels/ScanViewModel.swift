@@ -20,6 +20,9 @@ final class ScanViewModel {
     var currentAsset: PHAsset?
     var isParsing = false
     var parseStageMessage: String = ""
+    /// 用户请求跳过当前卡住的照片时置为 true。
+    /// 跳过不会终止整个批次，而是继续下一张。
+    var skipRequested = false
 
     /// 批量识别并保存完成后置为 true，View 据此关闭 sheet。
     var batchFinished = false
@@ -41,6 +44,10 @@ final class ScanViewModel {
     private let ocrService = OCRService()
     private var modelContext: ModelContext?
     private var progressObserver: Task<Void, Never>?
+    /// 当前 parseNextPhoto 的 Task 引用，用于跳过时调用 .cancel()。
+    /// 仅靠 skipRequested 标志无法中断 withTaskCancellationHandler 的 await，
+    /// 必须真正 cancel Task 才能让 onCancel 立即触发。
+    private var parseTask: Task<Void, Never>?
     /// 标记当前 `parseNextPhoto` 流程是否属于「相册批量扫描」上下文。
     /// 仅在该上下文下才把识别进度写入扫描断点（单张导入不属于任何扫描区间，
     /// 不应改动断点状态）。
@@ -60,6 +67,14 @@ final class ScanViewModel {
 
     func startScan() async {
         LoggerService.shared.log("[ScanViewModel.startScan] 被调用")
+        // 重置上次跳过残留的状态，避免 skipRequested 等标志影响新一轮扫描
+        skipRequested = false
+        isParsing = false
+        currentParseIndex = 0
+        skippedCount = 0
+        parseTask?.cancel()
+        parseTask = nil
+
         isScanning = true
         isBatchScanContext = true
         scanProgress = 0
@@ -107,7 +122,7 @@ final class ScanViewModel {
         if photoService.resumedRecognition {
             currentParseIndex = 0
             isParsing = true
-            await parseNextPhoto()
+            startParsing()
         } else {
             showConfirmation = true
         }
@@ -148,6 +163,25 @@ final class ScanViewModel {
         scannedPhotos.filter { $0.isSelected }
     }
 
+    /// 用户请求跳过当前卡住的那张照片，继续识别下一张。
+    /// 与取消不同，跳过不会终止整个批次，只是放弃当前这张未完成的识别。
+    func skipCurrentPhoto() {
+        LoggerService.shared.log("[ScanViewModel.skipCurrentPhoto] 被调用")
+        skipRequested = true
+        parseTask?.cancel()
+    }
+
+    /// 启动 parseNextPhoto 并存储 Task 引用，供 skipCurrentPhoto 使用。
+    func startParsing() {
+        LoggerService.shared.log("[ScanViewModel.startParsing] 被调用")
+        parseTask?.cancel()
+        // 使用 Task { @MainActor in ... } 确保 parseNextPhoto 在主 actor 上运行，
+        // 这样 withTaskCancellationHandler 的 onCancel 才能正确触发。
+        parseTask = Task { @MainActor [weak self] in
+            await self?.parseNextPhoto()
+        }
+    }
+
     func parseNextPhoto() async {
         LoggerService.shared.log("[ScanViewModel.parseNextPhoto] 被调用, selectedPhotos.count = \(selectedPhotos.count), currentParseIndex = \(currentParseIndex)")
 
@@ -170,6 +204,27 @@ final class ScanViewModel {
             return
         }
 
+        // 检查用户是否已请求跳过当前照片
+        // （取消按钮不再 cancel Task，所以这里只处理跳过场景）
+        guard !Task.isCancelled else {
+            // 用户点了"跳过"：不终止整个批次，而是放弃当前照片继续下一张。
+            // 必须启动一个新的 Task 来跑下一张，因为当前 Task 已被 cancel，
+            // 在被取消的 Task 里递归调用 parseNextPhoto() 会立即命中
+            // Task.isCancelled 检查而误判为取消。
+            if skipRequested {
+                skipRequested = false
+                skippedCount += 1
+                currentParseIndex += 1
+                parseStageMessage = ""
+                startParsing()
+                return
+            }
+            // 非 skip 的 cancel（理论上现在不会走到这里，因为取消按钮不再 cancel Task，
+            // 但保留兜底以防外部调用）：直接结束解析。
+            isParsing = false
+            return
+        }
+
         isParsing = true
         let photo = selected[currentParseIndex]
         currentAsset = photo.asset
@@ -187,6 +242,11 @@ final class ScanViewModel {
             }
             currentParseIndex += 1
             parseStageMessage = ""
+            // 检查跳过（取消按钮不再 cancel Task，这里只处理跳过）
+            guard !Task.isCancelled else {
+                isParsing = false
+                return
+            }
             if currentParseIndex < selected.count {
                 await parseNextPhoto()
             } else {
@@ -195,7 +255,27 @@ final class ScanViewModel {
             return
         }
 
-        let image = await photoService.loadFullImage(for: photo.asset)
+        let image = await withCancellableDetached { [photoService] in
+            await photoService.loadFullImage(for: photo.asset)
+        } onCancelled: {
+            nil
+        }
+
+        // 检查用户是否已请求跳过当前照片
+        guard !Task.isCancelled else {
+            // 用户点了"跳过"：不终止整个批次，而是放弃当前照片继续下一张。
+            // 必须启动一个新的 Task，因为当前 Task 已被 cancel。
+            if skipRequested {
+                skipRequested = false
+                skippedCount += 1
+                currentParseIndex += 1
+                parseStageMessage = ""
+                startParsing()
+                return
+            }
+            isParsing = false
+            return
+        }
 
         var finalReport: OCRService.ParsedReport
         if let image {
@@ -214,7 +294,15 @@ final class ScanViewModel {
             let lookup: (String, String) -> Double? = { field, raw in
                 snapshot[field]?[OCRCorrection.normalize(raw)]
             }
-            let result: OCRService.ParsedReport = await Task.detached(priority: .userInitiated) {
+            // 关键修复：OCR 的 handler.perform([request]) 是同步阻塞调用，
+            // 无法被 Task 取消中断。若用 .value 等待，主 actor 会被卡住
+            // 直到 OCR 跑完（模拟器上单张可能数十秒），用户点取消无反应。
+            //
+            // 方案：用 continuation 把 OCR 放到 detached task 里跑，主 actor
+            // 只 await continuation。取消时立即 resume continuation 返回失败
+            // 报告，不再等待 OCR。detached task 仍会在后台跑完（Vision perform
+            // 不可中断），但其结果被丢弃。
+            let result: OCRService.ParsedReport = await withCancellableDetached {
                 do {
                     return try ocr.parseReport(from: image, corrections: lookup)
                 } catch {
@@ -222,7 +310,26 @@ final class ScanViewModel {
                     failed.failedFields = Set(["all"])
                     return failed
                 }
-            }.value
+            } onCancelled: {
+                var failed = OCRService.ParsedReport()
+                failed.failedFields = Set(["all"])
+                return failed
+            }
+            // 若因取消提前返回（result 为默认空报告），交给后续检查处理。
+            if Task.isCancelled {
+                // 用户点了"跳过"：放弃当前照片继续下一张。
+                // 必须启动一个新的 Task，因为当前 Task 已被 cancel。
+                if skipRequested {
+                    skipRequested = false
+                    skippedCount += 1
+                    currentParseIndex += 1
+                    parseStageMessage = ""
+                    startParsing()
+                    return
+                }
+                isParsing = false
+                return
+            }
             // 回到主 actor 后再把 useCount 累加上去
             if let context = modelContext {
                 for (field, raw) in result.rawTexts {
@@ -301,6 +408,12 @@ final class ScanViewModel {
         currentParseIndex += 1
         parseStageMessage = ""
 
+        // 检查跳过（取消按钮不再 cancel Task）
+        guard !Task.isCancelled else {
+            isParsing = false
+            return
+        }
+
         // 继续下一张，直到全部处理完。
         if currentParseIndex < selected.count {
             await parseNextPhoto()
@@ -320,14 +433,18 @@ final class ScanViewModel {
         BackgroundActivityManager.clearReparseCheckpoint()
         batchFinished = true
         isParsing = false
+        parseTask = nil
         LoggerService.shared.log("[ScanViewModel.finishBatch] 完成, batchFinished = \(batchFinished)")
     }
 
     func reset() {
+        parseTask?.cancel()
+        parseTask = nil
         currentParseIndex = 0
         currentThumbnail = nil
         currentAsset = nil
         isParsing = false
+        skipRequested = false
         showConfirmation = false
         scannedPhotos = []
         parseStageMessage = ""
@@ -729,3 +846,76 @@ final class ScanViewModel {
         return nil
     }
 }
+
+// MARK: - Cancellable Detached Task Helper
+
+    /// 运行一个 detached task，但允许父 Task 取消时立即返回默认值，
+    /// 不再等待同步阻塞的底层调用（如 Vision handler.perform）。
+    ///
+    /// 原理：用 continuation 桥接 detached task 与主 actor。取消时立即
+    /// resume continuation 返回 T()，detached task 仍在后台跑完但结果被丢弃。
+    private func withCancellableDetached<T: Sendable>(
+        _ task: @escaping @Sendable () async -> T,
+        onCancelled: @escaping () -> T
+    ) async -> T {
+        let box = ContinuationBox<T>()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { cont in
+                box.setCont(cont)
+                Task.detached(priority: .userInitiated) {
+                    let result = await task()
+                    box.resume(returning: result)
+                }
+            }
+        } onCancel: {
+            // onCancel 在非主 actor 上下文运行，不能直接调用 LoggerService（main actor isolated）。
+            // 用 Task { @MainActor in ... } 包裹日志。
+            Task { @MainActor in
+                LoggerService.shared.log("[withCancellableDetached] onCancel 触发，立即 resume continuation")
+            }
+            box.resume(returning: onCancelled())
+        }
+    }
+
+    /// 安全 resume continuation 一次（防止 OCR 完成和取消同时触发导致 double resume）。
+    /// 线程安全：detached task 与 onCancel 可能从不同线程并发调用 resume。
+    ///
+    /// 关键修复：如果 `resume` 在 `cont` 被设置之前调用（竞态：onCancel 在
+    /// withCheckedContinuation 的 closure 设置 cont 之前触发），需要缓存值，
+    /// 等 `setCont` 被调用时立即 resume，否则 continuation 永远不会恢复导致死锁。
+    private final class ContinuationBox<T> {
+        private var cont: CheckedContinuation<T, Never>?
+        private let lock = NSLock()
+        private var resumed = false
+        private var pendingValue: T?
+
+        func setCont(_ cont: CheckedContinuation<T, Never>) {
+            lock.lock()
+            let valueToResume: T? = resumed ? pendingValue : nil
+            if !resumed {
+                self.cont = cont
+            }
+            lock.unlock()
+            // 在锁外 resume，避免持锁时回调到主 actor
+            if let value = valueToResume {
+                cont.resume(returning: value)
+            }
+        }
+
+        func resume(returning value: T) {
+            lock.lock()
+            guard !resumed else {
+                lock.unlock()
+                return
+            }
+            resumed = true
+            let contToResume = cont
+            if contToResume == nil {
+                // cont 还没被设置，缓存值，等 setCont 时 resume
+                pendingValue = value
+            }
+            lock.unlock()
+            contToResume?.resume(returning: value)
+        }
+    }
+

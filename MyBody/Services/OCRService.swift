@@ -98,7 +98,9 @@ final class OCRService: Sendable {
 
         let primary = try runRecognition(on: processed ?? cgImage)
         // 如果预处理版数字 box 数偏少,再回退到原图尝试一次,取识别到的文本更多的一版
-        if processed != nil {
+        // 优化：若预处理版已识别到足够多的 box（≥10），跳过冗余的第二次 OCR，
+        // 显著减少阻塞时间（模拟器上单次 OCR 可能数十秒）。
+        if processed != nil && primary.count < 10 {
             let fallback = (try? runRecognition(on: cgImage)) ?? []
             return primary.count >= fallback.count ? primary : fallback
         }

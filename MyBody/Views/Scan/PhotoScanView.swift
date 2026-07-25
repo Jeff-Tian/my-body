@@ -48,7 +48,7 @@ struct PhotoScanView: View {
                         viewModel.showConfirmation = false
                         viewModel.currentParseIndex = 0
                         viewModel.isParsing = true   // 立即显示 loading，避免等 Task 调度时闪白
-                        Task { await viewModel.parseNextPhoto() }
+                        viewModel.startParsing()
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                 } else if viewModel.batchFinished {
@@ -134,6 +134,9 @@ struct PhotoScanView: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("取消") {
+                        // 简化取消逻辑：直接 reset + dismiss，不尝试中断 OCR。
+                        // OCR 在后台 detached task 里跑完，结果被丢弃。
+                        // 这避免了 withTaskCancellationHandler 的竞态和状态残留问题。
                         viewModel.reset()
                         dismiss()
                     }
@@ -340,6 +343,19 @@ struct PhotoScanView: View {
                     .font(.caption)
                     .foregroundColor(.secondary)
             }
+
+            // 跳过按钮：当某张照片识别卡住时，用户可以跳过它继续识别后面的照片
+            Button {
+                viewModel.skipCurrentPhoto()
+            } label: {
+                Label("跳过当前照片", systemImage: "forward.fill")
+                    .font(.subheadline)
+                    .foregroundColor(.appOrange)
+                    .padding(.horizontal, 20)
+                    .padding(.vertical, 8)
+                    .background(Color.appOrange.opacity(0.12), in: Capsule())
+            }
+            .buttonStyle(.plain)
         }
     }
 }
