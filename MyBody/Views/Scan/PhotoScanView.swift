@@ -38,6 +38,9 @@ struct PhotoScanView: View {
     /// 正在执行移动操作。
     @State private var isMovingToShenji = false
 
+    /// 超时错误界面中「已复制」toast 的显示状态。
+    @State private var showCopiedToast = false
+
     // MARK: - Body
 
     var body: some View {
@@ -62,6 +65,11 @@ struct PhotoScanView: View {
             .overlay {
                 if isReparsing {
                     reparsingOverlay
+                }
+            }
+            .overlay {
+                if viewModel.ocrTimeoutError != nil {
+                    ocrTimeoutErrorOverlay
                 }
             }
             .onAppear {
@@ -167,6 +175,95 @@ struct PhotoScanView: View {
         .transition(.opacity)
         .accessibilityElement(children: .combine)
         .accessibilityLabel("正在重新识别已有报告")
+    }
+
+    // MARK: - OCR 超时错误界面
+
+    /// 超时/死锁时显示的全屏错误 overlay：展示诊断信息 + 可复制 + 重试/跳过。
+    private var ocrTimeoutErrorOverlay: some View {
+        ZStack {
+            Color.black.opacity(0.5).ignoresSafeArea()
+            VStack(spacing: 16) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 40))
+                    .foregroundColor(.appOrange)
+
+                Text("识别超时")
+                    .font(.headline)
+                    .foregroundColor(.white)
+
+                Text("这张照片识别超过 10 秒仍未完成，可能是图片过大、格式异常或系统资源紧张。")
+                    .font(.caption)
+                    .foregroundColor(.white.opacity(0.85))
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 8)
+
+                // 可滚动的诊断文本框
+                ScrollView {
+                    Text(viewModel.ocrTimeoutError ?? "")
+                        .font(.system(.caption, design: .monospaced))
+                        .foregroundColor(.white.opacity(0.9))
+                        .multilineTextAlignment(.leading)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .textSelection(.enabled)
+                }
+                .frame(maxHeight: 200)
+                .padding(12)
+                .background(Color.black.opacity(0.3), in: RoundedRectangle(cornerRadius: 10))
+
+                if showCopiedToast {
+                    Label("已复制到剪贴板", systemImage: "checkmark.circle.fill")
+                        .font(.caption)
+                        .foregroundColor(.appGreen)
+                        .transition(.opacity)
+                }
+
+                HStack(spacing: 12) {
+                    Button {
+                        copyDiagnosticText()
+                    } label: {
+                        Label("复制诊断信息", systemImage: "doc.on.doc")
+                            .font(.subheadline)
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 10)
+                            .background(Color.white.opacity(0.2), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        viewModel.skipAfterTimeout()
+                    } label: {
+                        Label("跳过此照片", systemImage: "forward.fill")
+                            .font(.subheadline)
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 10)
+                            .background(Color.appOrange.opacity(0.8), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(24)
+            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 20))
+            .padding(.horizontal, 24)
+        }
+        .transition(.opacity)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("OCR 识别超时")
+    }
+
+    private func copyDiagnosticText() {
+        let text = viewModel.ocrTimeoutError ?? ""
+        UIPasteboard.general.string = text
+        LoggerService.shared.log("[PhotoScanView] 用户复制了超时诊断信息 (\(text.count) 字符)")
+        withAnimation { showCopiedToast = true }
+        Task {
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            await MainActor.run {
+                withAnimation { showCopiedToast = false }
+            }
+        }
     }
 
     /// 文案优先使用 ViewModel 暴露的索引；为 0 时退化为「重新识别中…」。

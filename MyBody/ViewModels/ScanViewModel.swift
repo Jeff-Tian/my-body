@@ -40,6 +40,10 @@ final class ScanViewModel {
     /// 批量「重新识别」进度：总条数（即 `duplicateAssetIds.count` 启动快照）。
     var reparseTotal: Int = 0
 
+    /// OCR 超时/失败时的诊断信息。非 nil 时 UI 显示错误界面（含可复制文本）。
+    /// 置为 nil 可清除错误（用户点了「重试」或「跳过」）。
+    var ocrTimeoutError: String?
+
     private let photoService = PhotoScanService()
     private let ocrService = OCRService()
     private var modelContext: ModelContext?
@@ -171,10 +175,76 @@ final class ScanViewModel {
         parseTask?.cancel()
     }
 
+    /// 超时后用户点击「跳过此照片」时调用。
+    /// 与 skipCurrentPhoto 不同：超时时 parseNextPhoto 可能已经 return 了
+    /// （continuation 被 GCD 定时器 resume），parseTask 可能已经结束，
+    /// 所以不能靠 cancel parseTask 来跳过。而是直接推进索引并启动新 Task。
+    func skipAfterTimeout() {
+        LoggerService.shared.log("[ScanViewModel.skipAfterTimeout] 被调用, currentParseIndex=\(currentParseIndex)")
+        ocrTimeoutError = nil
+        skippedCount += 1
+        currentParseIndex += 1
+        parseStageMessage = ""
+        if currentParseIndex < selectedPhotos.count {
+            startParsing()
+        } else {
+            finishBatch()
+        }
+    }
+
+    /// 主线程看门狗：检测主线程是否被同步阻塞。
+    /// 在后台 GCD 线程上每 2 秒向主队列派发一个空 block，如果 1 秒内没执行，
+    /// 说明主线程被卡死，打印线程栈到 stderr（Xcode Console 可见）。
+    /// 这是纯 GCD 实现，不依赖 Swift concurrency，主线程卡死时仍能工作。
+    private final class MainThreadWatchdog {
+        private var timer: DispatchSourceTimer?
+        private let queue = DispatchQueue(label: "com.mybody.watchdog", qos: .utility)
+
+        func start() {
+            stop()
+            let t = DispatchSource.makeTimerSource(queue: queue)
+            t.schedule(deadline: .now(), repeating: 2.0)
+            t.setEventHandler { [weak self] in
+                self?.checkMainThread()
+            }
+            t.resume()
+            timer = t
+        }
+
+        func stop() {
+            timer?.cancel()
+            timer = nil
+        }
+
+        private func checkMainThread() {
+            var executed = false
+            let sema = DispatchSemaphore(value: 0)
+            DispatchQueue.main.async {
+                executed = true
+                sema.signal()
+            }
+            let result = sema.wait(timeout: .now() + 1.0)
+            if result == .timedOut && !executed {
+                // 主线程被阻塞超过 1 秒！
+                print("[Watchdog] ⚠️ 主线程被阻塞超过 1 秒！")
+                print("[Watchdog] 当前时间: \(Date())")
+                // 打印主线程栈（通过 signal 方式太复杂，这里用简单提示）
+                print("[Watchdog] 请立即在 Xcode 中点击 Debug > Pause，查看主线程栈！")
+            }
+        }
+
+        deinit { stop() }
+    }
+
+    private var watchdog: MainThreadWatchdog?
+
     /// 启动 parseNextPhoto 并存储 Task 引用，供 skipCurrentPhoto 使用。
     func startParsing() {
         LoggerService.shared.log("[ScanViewModel.startParsing] 被调用")
         parseTask?.cancel()
+        // 启动主线程看门狗
+        watchdog = MainThreadWatchdog()
+        watchdog?.start()
         // 使用 Task { @MainActor in ... } 确保 parseNextPhoto 在主 actor 上运行，
         // 这样 withTaskCancellationHandler 的 onCancel 才能正确触发。
         parseTask = Task { @MainActor [weak self] in
@@ -203,6 +273,9 @@ final class ScanViewModel {
             finishBatch()
             return
         }
+
+        // 清除上一次的超时错误（开始处理新的一张）
+        ocrTimeoutError = nil
 
         // 检查用户是否已请求跳过当前照片
         // （取消按钮不再 cancel Task，所以这里只处理跳过场景）
@@ -255,10 +328,36 @@ final class ScanViewModel {
             return
         }
 
-        let image = await withCancellableDetached { [photoService] in
+        let imageResult = await withCancellableDetached { [photoService] in
             await photoService.loadFullImage(for: photo.asset)
         } onCancelled: {
             nil
+        } onTimeout: {
+            nil
+        } diagnosticContext: { [assetId] in
+            """
+            阶段: 加载原图
+            Asset ID: \(assetId)
+            Asset 创建时间: \(photo.asset.creationDate.map { ISO8601DateFormatter().string(from: $0) } ?? "未知")
+            像素尺寸: \(photo.asset.pixelWidth)×\(photo.asset.pixelHeight)
+            """
+        }
+        let image = imageResult.value
+
+        // 图片加载超时：直接跳过这张照片，不继续 OCR
+        if imageResult.timedOut {
+            LoggerService.shared.log("[ScanViewModel.parseNextPhoto] 图片加载超时，跳过 assetId=\(assetId)")
+            skippedCount += 1
+            currentParseIndex += 1
+            parseStageMessage = ""
+            // 超时后不递归调用 parseNextPhoto（可能仍处于不良状态），
+            // 而是启动新 Task 处理下一张
+            if currentParseIndex < selected.count {
+                startParsing()
+            } else {
+                finishBatch()
+            }
+            return
         }
 
         // 检查用户是否已请求跳过当前照片
@@ -302,7 +401,7 @@ final class ScanViewModel {
             // 只 await continuation。取消时立即 resume continuation 返回失败
             // 报告，不再等待 OCR。detached task 仍会在后台跑完（Vision perform
             // 不可中断），但其结果被丢弃。
-            let result: OCRService.ParsedReport = await withCancellableDetached {
+            let ocrResult = await withCancellableDetached {
                 do {
                     return try ocr.parseReport(from: image, corrections: lookup)
                 } catch {
@@ -314,7 +413,38 @@ final class ScanViewModel {
                 var failed = OCRService.ParsedReport()
                 failed.failedFields = Set(["all"])
                 return failed
+            } onTimeout: {
+                var failed = OCRService.ParsedReport()
+                failed.failedFields = Set(["all"])
+                return failed
+            } diagnosticContext: { [assetId] in
+                let imgSize = image.size
+                let imgScale = image.scale
+                return """
+                阶段: OCR 文字识别 (Vision handler.perform)
+                Asset ID: \(assetId)
+                图片尺寸(pt): \(Int(imgSize.width))×\(Int(imgSize.height)) @\(imgScale)x
+                图片像素: \(Int(imgSize.width * imgScale))×\(Int(imgSize.height * imgScale))
+                OCR 纠正项数: \(snapshot.count)
+                """
             }
+            let result = ocrResult.value
+
+            // OCR 超时：跳过这张照片，不继续保存/写库
+            if ocrResult.timedOut {
+                LoggerService.shared.log("[ScanViewModel.parseNextPhoto] OCR 超时，跳过 assetId=\(assetId)")
+                skippedCount += 1
+                currentParseIndex += 1
+                parseStageMessage = ""
+                // 超时后启动新 Task 处理下一张（当前 Task 可能处于不良状态）
+                if currentParseIndex < selected.count {
+                    startParsing()
+                } else {
+                    finishBatch()
+                }
+                return
+            }
+
             // 若因取消提前返回（result 为默认空报告），交给后续检查处理。
             if Task.isCancelled {
                 // 用户点了"跳过"：放弃当前照片继续下一张。
@@ -364,7 +494,13 @@ final class ScanViewModel {
         // 自动保存：把照片数据一起存下来，以便日后核对。
         if let context = modelContext {
             let photoData = image?.jpegData(compressionQuality: 0.7)
-            let captureDate = photo.asset.exifCaptureDate
+            // 修复 0x8BADF00D 死锁：exifCaptureDate 内部用 DispatchSemaphore.wait()
+            // 同步等 PHImageManager 回调，在 MainActor 上调用会死锁（主线程栈：
+            // semaphore_wait_trap → PHAsset.exifCaptureDate.getter）。
+            // 必须在后台线程取值。
+            let captureDate = await fetchExifCaptureDateOffMain(
+                localIdentifier: photo.asset.localIdentifier
+            )
             let record = finalReport.toRecord(
                 photoData: photoData,
                 assetIdentifier: photo.asset.localIdentifier,
@@ -426,6 +562,8 @@ final class ScanViewModel {
     /// 这样下次进入不会再续传，而是从头开始一次全新扫描。
     private func finishBatch() {
         LoggerService.shared.log("[ScanViewModel.finishBatch] 被调用, isBatchScanContext = \(isBatchScanContext)")
+        watchdog?.stop()
+        watchdog = nil
         if isBatchScanContext {
             photoService.recordRecognitionCompleted()
         }
@@ -440,6 +578,8 @@ final class ScanViewModel {
     func reset() {
         parseTask?.cancel()
         parseTask = nil
+        watchdog?.stop()
+        watchdog = nil
         currentParseIndex = 0
         currentThumbnail = nil
         currentAsset = nil
@@ -455,6 +595,7 @@ final class ScanViewModel {
         duplicateAssetIds = []
         reparseIndex = 0
         reparseTotal = 0
+        ocrTimeoutError = nil
         isBatchScanContext = false
         preloadedAssets = []
         // 用户手动复位，丢弃可能残留的重新识别断点。
@@ -845,36 +986,164 @@ final class ScanViewModel {
 
         return nil
     }
-}
 
-// MARK: - Cancellable Detached Task Helper
+    // MARK: - Cancellable Detached Task Helper
 
     /// 运行一个 detached task，但允许父 Task 取消时立即返回默认值，
     /// 不再等待同步阻塞的底层调用（如 Vision handler.perform）。
     ///
     /// 原理：用 continuation 桥接 detached task 与主 actor。取消时立即
     /// resume continuation 返回 T()，detached task 仍在后台跑完但结果被丢弃。
+    ///
+    /// 超时机制使用 GCD `DispatchSourceTimer`（而非 Swift concurrency 的
+    /// `Task.sleep`），因为 `handler.perform()` 可能阻塞 Swift 协作线程池，
+    /// 导致 `Task.detached` + `Task.sleep` 永远无法被调度执行。
+    /// GCD 定时器运行在独立的 GCD 线程上，不受协作线程池状态影响。
+    /// 超时后通过 `DispatchQueue.main.async`（GCD）而非 `MainActor.run`
+    /// （Swift concurrency）设置错误状态，避免依赖可能被阻塞的 Swift 运行时。
+    ///
+    /// - Parameters:
+    ///   - task: 要在后台执行的任务
+    ///   - onCancelled: 取消时返回的默认值
+    ///   - timeoutSeconds: 超时时间（秒），默认 10。超时后返回 onTimeout 并打印诊断日志。
+    ///   - onTimeout: 超时返回的默认值
+    ///   - diagnosticContext: 超时时写入 `ocrTimeoutError` 的上下文信息（assetId、
+    ///     图片尺寸、阶段等），帮助用户排查。传 nil 则使用默认诊断文案。
+    /// - Returns: 元组 `(value: T, timedOut: Bool)`，timedOut 为 true 表示超时触发。
     private func withCancellableDetached<T: Sendable>(
         _ task: @escaping @Sendable () async -> T,
-        onCancelled: @escaping () -> T
-    ) async -> T {
+        onCancelled: @escaping () -> T,
+        timeoutSeconds: TimeInterval = 10,
+        onTimeout: @escaping () -> T,
+        diagnosticContext: @escaping @Sendable () -> String = { "" }
+    ) async -> (value: T, timedOut: Bool) {
         let box = ContinuationBox<T>()
-        return await withTaskCancellationHandler {
+        // weak self 供超时 GCD 回调在后台线程安全地回到主线程设置错误状态。
+        // ScanViewModel 是 @MainActor isolated，不能直接被 detached task 捕获。
+        weak var weakSelf = self
+
+        // 在 withTaskCancellationHandler 外部先启动 GCD 定时器，
+        // 确保即使协作线程池被阻塞，定时器仍能在 GCD 线程上正常触发。
+        let timer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
+        timer.schedule(deadline: .now() + timeoutSeconds)
+        timer.setEventHandler { [weak box] in
+            guard let box = box else { return }
+            // 先标记超时，防止 detached task 完成后重复 resume
+            let alreadyDone = box.markTimedOut()
+            guard alreadyDone else { return }
+
+            let ctx = diagnosticContext()
+            let diagnostic = """
+                [OCR 超时] \(timeoutSeconds) 秒内未返回，可能原因：
+                1. Vision handler.perform 卡死（图片过大/格式异常/模型问题）
+                2. 设备性能不足或系统资源紧张
+                3. 并发死锁（如 actor 违规导致 dispatch_sync 到主队列）
+
+                —— 诊断上下文 ——
+                \(ctx.isEmpty ? "（无）" : ctx)
+
+                建议：检查设备日志 [withCancellableDetached] 相关条目，
+                或尝试缩小图片尺寸后重试。
+                """
+
+            // 用 print 而非 LoggerService.shared.log()，因为 LoggerService 是
+            // @MainActor isolated，如果主线程被阻塞则无法调用。
+            // print 直接输出到 stdout，不依赖任何 actor。
+            print("[OCRTimeout] \(diagnostic)")
+
+            // 用 DispatchQueue.main.async（GCD）而非 MainActor.run（Swift concurrency），
+            // 因为 Swift concurrency 的 MainActor.run 依赖协作线程池调度，
+            // 如果协作线程池被阻塞则永远无法执行。
+            // GCD 的 DispatchQueue.main.async 直接向主队列派发 block，
+            // 不经过 Swift concurrency 调度器。
+            DispatchQueue.main.async {
+                weakSelf?.ocrTimeoutError = diagnostic
+            }
+
+            box.resume(returning: onTimeout())
+        }
+        timer.resume()
+
+        let result: T = await withTaskCancellationHandler {
             await withCheckedContinuation { cont in
                 box.setCont(cont)
+
+                // 启动后台任务
                 Task.detached(priority: .userInitiated) {
                     let result = await task()
+                    // 任务正常完成，取消 GCD 定时器
+                    timer.cancel()
                     box.resume(returning: result)
                 }
             }
         } onCancel: {
-            // onCancel 在非主 actor 上下文运行，不能直接调用 LoggerService（main actor isolated）。
-            // 用 Task { @MainActor in ... } 包裹日志。
-            Task { @MainActor in
-                LoggerService.shared.log("[withCancellableDetached] onCancel 触发，立即 resume continuation")
-            }
+            // onCancel 在非主 actor 上下文运行，取消 GCD 定时器
+            timer.cancel()
+            // 用 print 而非 LoggerService（@MainActor isolated）
+            print("[OCRTimeout] onCancel 触发，立即 resume continuation")
             box.resume(returning: onCancelled())
         }
+
+        let timedOut = box.isTimedOut
+        return (result, timedOut)
+    }
+
+    /// 测试专用接口：暴露带超时的 withCancellableDetached 供单元测试调用。
+    /// 生产代码请使用 parseNextPhoto 等公开入口，不要直接调用此方法。
+    public func withCancellableDetachedForTest<T: Sendable>(
+        task: @escaping @Sendable () async -> T,
+        onCancelled: @escaping () -> T,
+        onTimeout: @escaping () -> T,
+        timeoutSeconds: TimeInterval
+    ) async -> (value: T, timedOut: Bool) {
+        await withCancellableDetached(
+            task,
+            onCancelled: onCancelled,
+            timeoutSeconds: timeoutSeconds,
+            onTimeout: onTimeout
+        )
+    }
+
+    /// 测试专用：模拟一次 OCR 超时，验证 `ocrTimeoutError` 被正确设置。
+    /// 返回生成的诊断文本（即 `ocrTimeoutError` 的值）。
+    @discardableResult
+    public func simulateTimeoutForTest(timeoutSeconds: TimeInterval) async -> String {
+        ocrTimeoutError = nil
+        let _: (value: String, timedOut: Bool) = await withCancellableDetached(
+            {
+                // 永远挂起，模拟 Vision handler.perform 死锁
+                await withCheckedContinuation { (_: CheckedContinuation<String, Never>) in }
+            },
+            onCancelled: { "cancelled" },
+            timeoutSeconds: timeoutSeconds,
+            onTimeout: { "timeout" },
+            diagnosticContext: { "Asset ID: test-asset-123\n阶段: OCR 文字识别" }
+        )
+        return ocrTimeoutError ?? ""
+    }
+
+    /// 在后台线程异步获取 PHAsset 的 exifCaptureDate。
+    ///
+    /// 为什么必须挪到后台：PHAsset.exifCaptureDate 内部用 DispatchSemaphore.wait()
+    /// 同步等 PHImageManager 回调；在 MainActor 上调用会死锁（回调等不到主线程），
+    /// 2026-07-26 真机 0x8BADF00D 崩溃报告已证实（主线程栈顶是 semaphore_wait_trap）。
+    ///
+    /// - Parameter localIdentifier: PHAsset.localIdentifier
+    /// - Returns: EXIF DateTimeOriginal；asset 不存在或无 EXIF 时返回 nil。
+    public func fetchExifCaptureDateOffMain(localIdentifier: String) async -> Date? {
+        await Task.detached(priority: .utility) {
+            let assets = PHAsset.fetchAssets(
+                withLocalIdentifiers: [localIdentifier],
+                options: nil
+            )
+            guard let asset = assets.firstObject else { return nil }
+            return asset.exifCaptureDate
+        }.value
+    }
+
+    /// 测试专用接口：暴露 fetchExifCaptureDateOffMain 供单元测试调用。
+    public func fetchExifCaptureDateOffMainForTest(localIdentifier: String) async -> Date? {
+        await fetchExifCaptureDateOffMain(localIdentifier: localIdentifier)
     }
 
     /// 安全 resume continuation 一次（防止 OCR 完成和取消同时触发导致 double resume）。
@@ -888,6 +1157,29 @@ final class ScanViewModel {
         private let lock = NSLock()
         private var resumed = false
         private var pendingValue: T?
+        /// 超时标记，由 GCD 定时器设置。用于返回给调用方判断是否超时。
+        private var timedOut = false
+
+        /// GCD 定时器回调中调用，标记超时。返回 true 表示成功标记（之前未完成），
+        /// false 表示已经被 resume（任务完成或取消），不应再触发超时逻辑。
+        func markTimedOut() -> Bool {
+            lock.lock()
+            if resumed {
+                lock.unlock()
+                return false
+            }
+            timedOut = true
+            lock.unlock()
+            return true
+        }
+
+        /// 超时是否已触发（供调用方判断返回值来源）。
+        var isTimedOut: Bool {
+            lock.lock()
+            let v = timedOut
+            lock.unlock()
+            return v
+        }
 
         func setCont(_ cont: CheckedContinuation<T, Never>) {
             lock.lock()
@@ -918,4 +1210,5 @@ final class ScanViewModel {
             contToResume?.resume(returning: value)
         }
     }
+}
 

@@ -248,7 +248,13 @@ final class OCRService: Sendable {
         let allOtherKeys: [String] = specs.flatMap { $0.keys }
         for spec in specs {
             let competitorKeys = allOtherKeys.filter { k in !spec.keys.contains(k) }
-            if let hit = findValue(for: spec.keys, in: boxes, expected: spec.expected, competitorKeys: competitorKeys) {
+            if let hit = findValue(
+                for: spec.keys,
+                in: boxes,
+                expected: spec.expected,
+                competitorKeys: competitorKeys,
+                intValue: spec.intValue
+            ) {
                 // 先看用户是否已经为这段原始文本登记过纠正
                 if let corrected = corrections?(spec.name, hit.rawText) {
                     values[spec.name] = corrected
@@ -449,7 +455,8 @@ final class OCRService: Sendable {
         for keys: [String],
         in boxes: [TextBox],
         expected: ClosedRange<Double>,
-        competitorKeys: [String] = []
+        competitorKeys: [String] = [],
+        intValue: Bool = false
     ) -> (value: Double, rawText: String)? {
         // 优先匹配更长、更独特的关键字
         let sortedKeys = keys.sorted { $0.count > $1.count }
@@ -540,10 +547,57 @@ final class OCRService: Sendable {
                     return (n, b)
                 }
 
+            // ── Pattern G (2026-07-26): 源头剔除轴刻度 ─────────────────────
+            // 检测同行候选中是否存在"等距整数群"(柱状图坐标轴刻度特征)。
+            // 若存在,把这些轴刻度值从候选池里彻底移除 —— 不仅 Plan A 评分
+            // 不再看到它们,所有兜底分支(兜底 1/2/3)也不会再选到它们。
+            //
+            // 这是"体重 67.6 被识别成 30"的根因修复:旧逻辑只在评分里给轴
+            // 刻度 -5 分,但其他加分(+2 字号/+1 最右/+2 内圈=+5)可以完全
+            // 抵消,让轴刻度以净分 0 胜出;且 `pickHighestScoring` 返回 nil
+            // 后兜底逻辑又把轴刻度选出来。源头剔除一劳永逸。
+            let axisTickValues = detectAxisTickValues(from: rowCandidates, allBoxes: boxes)
+            let filteredCandidates: [(value: Double, box: TextBox)] =
+                axisTickValues.isEmpty
+                ? rowCandidates
+                : rowCandidates.filter { !axisTickValues.contains($0.value) }
+
+            // ── Pattern H (2026-07-26): 非整数字段拒绝孤立"裸整数" ──────────
+            // 体重/骨骼肌/体脂肪等字段的实测值通常是小数或带 kg 单位。
+            // 若过滤后同行只剩一个整数候选,且文本内无单位/小数,也检测不到
+            // 右侧紧邻的单位 box,则它极可能是漏网的坐标轴刻度(如 lone 30)。
+            // 仅对宽松区间字段(主要是体重 20...250)启用,避免误伤体脂肪量
+            // (1...100)这类实测值本就是整数的字段。
+            if !intValue,
+               (expected.upperBound - expected.lowerBound) > 100,
+               filteredCandidates.count == 1,
+               let only = filteredCandidates.first,
+               only.value.truncatingRemainder(dividingBy: 1) == 0,
+               !only.box.text.contains(".") {
+                let unitRegex = try? NSRegularExpression(
+                    pattern: #"^(kg|g|%|kcal|cm|ml|mm)$"#,
+                    options: [.caseInsensitive]
+                )
+                let hasAdjacentUnit = boxes.contains { b in
+                    if b.box == only.box.box && b.text == only.box.text { return false }
+                    let dx = b.left - only.box.right
+                    let dy = abs(b.cy - only.box.cy)
+                    let isClose = dx > -0.005 && dx < max(only.box.box.width, 0.03) * 1.5
+                        && dy < max(only.box.box.height, b.box.height) * 1.2
+                    guard isClose else { return false }
+                    let t = b.text.trimmingCharacters(in: .whitespaces)
+                    let range = NSRange(t.startIndex..., in: t)
+                    return unitRegex?.firstMatch(in: t, options: [], range: range) != nil
+                }
+                if !hasAdjacentUnit {
+                    continue
+                }
+            }
+
             // ── Plan A:候选评分 ─────────────────────────────────────────────
             // 在 narrowed 区间内的候选先做评分;若全军覆没再回到 expected。
-            let inNarrowed = rowCandidates.filter { narrowed.contains($0.value) }
-            let inExpected = rowCandidates.filter { expected.contains($0.value) }
+            let inNarrowed = filteredCandidates.filter { narrowed.contains($0.value) }
+            let inExpected = filteredCandidates.filter { expected.contains($0.value) }
 
             // ── Pattern D (2026-05-24): "硬收紧" ─────────────────────────────
             // 当行内印刷范围存在但所有同行数字候选都落在 narrowed 之外,
@@ -563,7 +617,7 @@ final class OCRService: Sendable {
             if !pool.isEmpty {
                 if let best = pickHighestScoring(
                     pool,
-                    allRowCandidates: rowCandidates,
+                    allRowCandidates: filteredCandidates,
                     labelCy: label.cy,
                     rowTol: rowTol
                 ) {
@@ -572,8 +626,8 @@ final class OCRService: Sendable {
             }
 
             // ── 兜底 1:仍有行内候选 → 取距离 expected 最近的(老逻辑) ─────────
-            if !rowCandidates.isEmpty {
-                if let best = rowCandidates.min(by: {
+            if !filteredCandidates.isEmpty {
+                if let best = filteredCandidates.min(by: {
                     distanceToRange($0.value, expected) < distanceToRange($1.value, expected)
                 }), distanceToRange(best.value, expected) <= expected.upperBound * 0.5 {
                     return (best.value, best.box.text)
@@ -589,6 +643,7 @@ final class OCRService: Sendable {
                     guard let n = primaryNumber(in: b.text, excludingKeys: keys) else { return nil }
                     return (n, b.cx, b.text)
                 }
+                .filter { axisTickValues.isEmpty || !axisTickValues.contains($0.0) }
             if let hit = rowNumbersIncludingRange.first(where: { expected.contains($0.0) }) {
                 return (hit.0, hit.2)
             }
@@ -603,6 +658,7 @@ final class OCRService: Sendable {
                     guard let n = primaryNumber(in: b.text, excludingKeys: keys) else { return nil }
                     return (n, label.cy - b.cy, b.text)
                 }
+                .filter { axisTickValues.isEmpty || !axisTickValues.contains($0.0) }
                 .sorted { $0.1 < $1.1 }
             if let hit = below.first(where: { expected.contains($0.0) }), hit.1 < 0.10 {
                 return (hit.0, hit.2)
@@ -610,6 +666,86 @@ final class OCRService: Sendable {
         }
 
         return nil
+    }
+
+    /// 检测同行候选中是否存在"等距整数群"（柱状图坐标轴刻度特征）。
+    ///
+    /// InBody 230 每个带柱状图的字段行都有 5 个左右等距整数刻度
+    /// (如体重行 30/55/80/105/130,体脂肪行 5/10/15/20/25),它们全部落在
+    /// 字段的宽松 `expected` 区间内,是"轴刻度被误读为实测值"的根因。
+    ///
+    /// 判定:取候选中所有整数,按 cx 排序,若 ≥ 3 个且相邻 cx 间距的
+    /// (max-min)/mean < 0.4,则判为等差数列。**只返回真正落在等距序列
+    /// 位置上的那些整数**——序列之外的整数(如实测值 68,虽是整数但
+    /// cx 偏离等距网格)不会被误判。
+    ///
+    /// 额外保护:右侧紧邻单位 box(kg/%/kcal 等)的整数会被视为实测值,
+    /// 不参与等距序列构建,避免"68 kg"这种合法整数实测值被当作轴刻度。
+    private func detectAxisTickValues(
+        from candidates: [(value: Double, box: TextBox)],
+        allBoxes boxes: [TextBox]
+    ) -> Set<Double> {
+        let unitRegex = try? NSRegularExpression(
+            pattern: #"^(kg|g|%|kcal|cm|ml|mm)$"#,
+            options: [.caseInsensitive]
+        )
+        let intCandidates = candidates
+            .filter { $0.value.truncatingRemainder(dividingBy: 1) == 0 }
+            .filter { cand in
+                // 若该整数右侧紧邻一个单位 box,则它是实测值而非轴刻度
+                let hasAdjacentUnit = boxes.contains { b in
+                    // 跳过自己
+                    if b.box == cand.box.box && b.text == cand.box.text { return false }
+                    let dx = b.left - cand.box.right
+                    let dy = abs(b.cy - cand.box.cy)
+                    let isCloseHorizontally = dx > -0.005 && dx < max(cand.box.box.width, 0.03) * 1.5
+                    let isSameRow = dy < max(cand.box.box.height, b.box.height) * 1.2
+                    guard isCloseHorizontally && isSameRow else { return false }
+                    let t = b.text.trimmingCharacters(in: .whitespaces)
+                    guard !t.isEmpty else { return false }
+                    let range = NSRange(t.startIndex..., in: t)
+                    return unitRegex?.firstMatch(in: t, options: [], range: range) != nil
+                }
+                return !hasAdjacentUnit
+            }
+            .sorted { $0.box.cx < $1.box.cx }
+        guard intCandidates.count >= 3 else { return [] }
+        let xs = intCandidates.map { $0.box.cx }
+        var gaps: [CGFloat] = []
+        for i in 1..<xs.count { gaps.append(xs[i] - xs[i - 1]) }
+        let meanGap = gaps.reduce(0, +) / CGFloat(gaps.count)
+        guard meanGap > 0.001 else { return [] }
+        let spread = (gaps.max()! - gaps.min()!) / meanGap
+        guard spread < 0.4 else { return [] }
+
+        // 只把"间距符合等距网格"的整数标记为轴刻度。
+        // 序列首尾及中间每个点的相邻间距都应接近 meanGap(容差 ±50%),
+        // 否则视为游离于序列之外(如实测值 68 夹在 55 和 80 之间但 cx 偏离)。
+        var tickValues: Set<Double> = []
+        for i in 0..<intCandidates.count {
+            let leftGap = i > 0 ? xs[i] - xs[i - 1] : nil
+            let rightGap = i < xs.count - 1 ? xs[i + 1] - xs[i] : nil
+            // 端点只有单侧间距,要求该侧间距落在 [0.5, 1.5] × meanGap 内;
+            // 中间点要求两侧间距都在容差内,避免游离整数(如实测值 68)
+            // 因一侧间距较大而被误判。
+            let isTick: Bool = {
+                switch (leftGap, rightGap) {
+                case let (l?, r?):
+                    return l >= meanGap * 0.5 && l <= meanGap * 1.5
+                        && r >= meanGap * 0.5 && r <= meanGap * 1.5
+                case let (l?, nil):
+                    return l >= meanGap * 0.5 && l <= meanGap * 1.5
+                case let (nil, r?):
+                    return r >= meanGap * 0.5 && r <= meanGap * 1.5
+                case (nil, nil):
+                    return false
+                }
+            }()
+            if isTick {
+                tickValues.insert(intCandidates[i].value)
+            }
+        }
+        return tickValues
     }
 
     /// 候选评分器(Plan A 核心)。
@@ -620,10 +756,9 @@ final class OCRService: Sendable {
     ///   - **+2**:值是小数(原始文本含 `.`) —— 实测值通常小数,刻度通常整数。
     ///   - **+2**:box 高度位于行内候选的上四分位 —— 实测值字号通常 2-3× 于刻度。
     ///   - **+1**:本候选是行内最靠右的 —— 实测值通常在 bar 末端。
-    ///   - **-5**:命中"等距整数群"(3+ 个整数候选间距大致相等) —— 轴刻度特征。
     ///
-    /// 等距判定:取候选中所有整数,按 cx 排序,若 3+ 个且相邻 cx 间距的
-    /// (max-min)/mean < 0.4,则判为等差数列;序列里的每个值都扣分。
+    /// 注:等距整数群(轴刻度)的剔除已上移到 `findValue` 层,在构建
+    /// `rowCandidates` 时就过滤掉了,因此本函数不再需要 -5 扣分逻辑。
     private func pickHighestScoring(
         _ pool: [(value: Double, box: TextBox)],
         allRowCandidates: [(value: Double, box: TextBox)],
@@ -637,22 +772,6 @@ final class OCRService: Sendable {
         let q3Height: CGFloat = heights.isEmpty
             ? 0
             : heights[min(heights.count - 1, (heights.count * 3) / 4)]
-
-        // 等距整数群检测:整行候选里的整数 cx 是否近似等差
-        let intCandidates = allRowCandidates
-            .filter { $0.value.truncatingRemainder(dividingBy: 1) == 0 }
-            .sorted { $0.box.cx < $1.box.cx }
-        let axisValueSet: Set<Double> = {
-            guard intCandidates.count >= 3 else { return [] }
-            let xs = intCandidates.map { $0.box.cx }
-            var gaps: [CGFloat] = []
-            for i in 1..<xs.count { gaps.append(xs[i] - xs[i - 1]) }
-            let meanGap = gaps.reduce(0, +) / CGFloat(gaps.count)
-            guard meanGap > 0.001 else { return [] }
-            let spread = (gaps.max()! - gaps.min()!) / meanGap
-            // 间距相对均匀(spread < 0.4) → 视为坐标轴
-            return spread < 0.4 ? Set(intCandidates.map { $0.value }) : []
-        }()
 
         // 最右候选(用 pool 而不是 allRow,保证落在合理区间内)
         let rightmostCx = pool.map { $0.box.cx }.max() ?? 0
@@ -691,10 +810,6 @@ final class OCRService: Sendable {
             let cyDist = abs(cand.box.cy - labelCy)
             if cyDist <= rowTol * 0.4 {
                 s += 2
-            }
-            // -5 等距整数群成员
-            if axisValueSet.contains(cand.value) {
-                s -= 5
             }
             return Scored(value: cand.value, box: cand.box, score: s)
         }

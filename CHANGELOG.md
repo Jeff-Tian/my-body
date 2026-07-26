@@ -1,5 +1,15 @@
 # Changelog
 
+## [Unreleased]
+
+### zh-Hans
+- 修复了照片识别流程中主线程死锁导致 app 被 iOS 看门狗强制终止（0x8BADF00D）的严重问题：读取 EXIF 拍摄时间改为后台异步执行。
+- 新增 OCR 超时保护机制（10 秒），超时后允许跳过当前照片继续识别，并提供可复制的诊断信息。
+
+### en-US
+- Fixed a critical main-thread deadlock that caused the iOS watchdog to force-kill the app (0x8BADF00D) during photo recognition: EXIF capture-date reading is now performed asynchronously off the main thread.
+- Added a 10-second OCR timeout guard that lets users skip the stuck photo and copy diagnostic details.
+
 ## [1.0] - 2026-07-12
 
 ### zh-Hans
