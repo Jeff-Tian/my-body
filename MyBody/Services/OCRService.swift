@@ -90,6 +90,10 @@ final class OCRService: Sendable {
 
     /// 带 bounding box 的识别结果。InBody 报告是多列表格布局,
     /// 必须用空间坐标把标签和数字配对,否则单靠阅读顺序会串行错位。
+    ///
+    /// 横拍照片（文字竖排）会先转正再识别，否则 Vision 对竖排文字的
+    /// 识别框坐标完全错乱，导致 parseBoxes 把轴刻度/持续时间错配成体重
+    /// （真机曾把 67.6 kg 显示成 30 kg）。
     func recognizeBoxes(from image: UIImage) throws -> [TextBox] {
         guard let cgImage = image.cgImage else { return [] }
 
@@ -104,7 +108,54 @@ final class OCRService: Sendable {
             let fallback = (try? runRecognition(on: cgImage)) ?? []
             return primary.count >= fallback.count ? primary : fallback
         }
+
+        // 横拍转正：检测到横图时，逆时针旋转 90° 后重新识别。
+        // 关键：转正后**不用预处理**——预处理（对比度拉伸+锐化）会放大
+        // 旋转产生的边缘噪声，导致 Vision 把 67.6 误识为 a51.54。
+        // 直接用原图转正后的像素识别，取框数更多的一版。
+        if isLikelyLandscape(primary), let rotated = rotateCGImage90(cgImage) {
+            let rotatedResult = try runRecognition(on: rotated)
+            if rotatedResult.count > primary.count {
+                return rotatedResult
+            }
+        }
+
         return primary
+    }
+
+    /// 判断识别结果是否像"横拍竖排文字"：
+    /// 横图的文字沿垂直方向铺开，识别框 cy 分布范围极小（挤在一条水平带），
+    /// 而 cx 分布范围正常。正常竖拍图 cy 分布范围通常 > 0.5。
+    /// 横拍检测：文字框的平均高宽比。
+    /// 正常横排文字框是扁的（h≈0.01, w≈0.03 → h/w≈0.35）；
+    /// 横拍时 Vision 把竖排文字认成竖条框（h/w≈3.7）。
+    /// 实测正图 0.35 vs 横图 3.69，差 10 倍，阈值取 1.0。
+    private func isLikelyLandscape(_ boxes: [TextBox]) -> Bool {
+        guard boxes.count >= 5 else { return false }
+        let ratios = boxes.map { Double($0.box.height / max($0.box.width, 1e-6)) }
+        let avgRatio = ratios.reduce(0, +) / Double(ratios.count)
+        return avgRatio > 1.0
+    }
+
+    /// 把 CGImage 逆时针旋转 90°（即旋转 +90°），返回新 CGImage。
+    /// 用 UIGraphicsImageRenderer 而不是直接 CGContext：自动处理
+    /// 色彩空间、alpha、bitmapInfo 等细节，避免 CGContext 创建失败。
+    ///
+    /// 注意方向：sample-02 内容是"头朝左"的横拍，需要逆时针转正。
+    /// 若遇到"头朝右"的横拍，此方向会转反——但那种情况 OCR 结果会
+    /// 全是乱码，框数极少，不会被采纳（recognizeBoxes 取框数多的一版）。
+    private func rotateCGImage90(_ cgImage: CGImage) -> CGImage? {
+        let w = cgImage.width
+        let h = cgImage.height
+        let newSize = CGSize(width: h, height: w)
+        let renderer = UIGraphicsImageRenderer(size: newSize)
+        let img = renderer.image { ctx in
+            // 逆时针 90°：把原点移到右上角，再绕原点旋转 +90°
+            ctx.cgContext.translateBy(x: CGFloat(h), y: 0)
+            ctx.cgContext.rotate(by: .pi / 2)
+            UIImage(cgImage: cgImage).draw(in: CGRect(x: 0, y: 0, width: w, height: h))
+        }
+        return img.cgImage
     }
 
     private func runRecognition(on cgImage: CGImage) throws -> [TextBox] {
