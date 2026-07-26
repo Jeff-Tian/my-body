@@ -22,6 +22,8 @@ struct PhotoScanView: View {
     @State private var showReparseDuplicatesConfirm = false
     /// reparse 期间显示全屏 overlay；同时屏蔽返回按钮。
     @State private var isReparsing = false
+    /// 批量「重新识别」的 Task 引用，供 reparse 期间「取消」按钮中断循环。
+    @State private var reparseTask: Task<Void, Never>?
     /// 完成后展示的汇总文案（成功/失败条数）；非 nil 时显示顶部 banner。
     @State private var reparseSummary: ReparseSummary?
 
@@ -125,7 +127,7 @@ struct PhotoScanView: View {
                 }
                 Button("重新识别") {
                     showReparseDuplicatesConfirm = false
-                    Task { await runBatchReparse() }
+                    reparseTask = Task { await runBatchReparse() }
                 }
             } message: {
                 Text("本次扫描发现 \(viewModel.duplicateAssetIds.count) 张报告之前已经导入过。是否用最新版本的识别引擎重新读取并覆盖这些报告的数值？\n\n（原始照片仍保留，只替换识别出的数值。）")
@@ -142,13 +144,21 @@ struct PhotoScanView: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("取消") {
+                        if isReparsing {
+                            // 中断批量重新识别：取消外层 Task，reparseDuplicateRecords
+                            // 循环内的 Task.isCancelled 检查会在下一条前退出；
+                            // 当前这条若正在 OCR，withCancellableDetached 的
+                            // cancellation handler 会立即 resume（最坏等本条超时）。
+                            reparseTask?.cancel()
+                            return
+                        }
                         // 简化取消逻辑：直接 reset + dismiss，不尝试中断 OCR。
                         // OCR 在后台 detached task 里跑完，结果被丢弃。
                         // 这避免了 withTaskCancellationHandler 的竞态和状态残留问题。
                         viewModel.reset()
                         dismiss()
                     }
-                    .disabled(isReparsing || isMovingToShenji)
+                    .disabled(isMovingToShenji)
                 }
             }
         }
@@ -232,9 +242,15 @@ struct PhotoScanView: View {
                     .buttonStyle(.plain)
 
                     Button {
-                        viewModel.skipAfterTimeout()
+                        if isReparsing {
+                            // 批量重新识别场景：循环已自行继续/结束，仅关闭浮层。
+                            viewModel.dismissOCRTimeoutError()
+                        } else {
+                            viewModel.skipAfterTimeout()
+                        }
                     } label: {
-                        Label("跳过此照片", systemImage: "forward.fill")
+                        Label(isReparsing ? "关闭" : "跳过此照片",
+                              systemImage: isReparsing ? "xmark.circle" : "forward.fill")
                             .font(.subheadline)
                             .foregroundColor(.white)
                             .padding(.horizontal, 16)
@@ -278,9 +294,18 @@ struct PhotoScanView: View {
 
     private func runBatchReparse() async {
         isReparsing = true
-        defer { isReparsing = false }
+        defer {
+            isReparsing = false
+            reparseTask = nil
+        }
 
         let result = await viewModel.reparseDuplicateRecords()
+
+        // 取消后不弹汇总和后续确认，直接收尾（用户主动放弃）。
+        if Task.isCancelled {
+            return
+        }
+
         let summary = ReparseSummary(succeeded: result.succeeded, failed: result.failed)
         withAnimation { reparseSummary = summary }
 

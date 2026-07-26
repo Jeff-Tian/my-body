@@ -248,13 +248,7 @@ final class OCRService: Sendable {
         let allOtherKeys: [String] = specs.flatMap { $0.keys }
         for spec in specs {
             let competitorKeys = allOtherKeys.filter { k in !spec.keys.contains(k) }
-            if let hit = findValue(
-                for: spec.keys,
-                in: boxes,
-                expected: spec.expected,
-                competitorKeys: competitorKeys,
-                intValue: spec.intValue
-            ) {
+            if let hit = findValue(for: spec.keys, in: boxes, expected: spec.expected, competitorKeys: competitorKeys) {
                 // 先看用户是否已经为这段原始文本登记过纠正
                 if let corrected = corrections?(spec.name, hit.rawText) {
                     values[spec.name] = corrected
@@ -267,21 +261,75 @@ final class OCRService: Sendable {
             }
         }
 
-        // Pattern F (Trusted Override) — 运动处方段落里 "基础体重：68.1 kg" 是普通印刷文本,
-        // 比柱状图行(常被 Vision 误读成 "w00.1kg" 或抓到坐标轴刻度如 "238")可靠得多。
-        // 当能从这段抽到值时,优先采信它,无论主路径是否给出了值。
-        // 注:若样张里没有这段(老报告/裁剪过的图),helper 返回 nil,主路径值原样保留。
-        if let trusted = extractWeightFromExercisePrescription(
+        // Pattern F (Conditional Rescue) — 运动处方段落里 "基础体重：68.1 kg" 是普通印刷文本,
+        // 通常比柱状图行(常被 Vision 误读成 "w00.1kg" 或抓到坐标轴刻度如 "238")可靠。
+        //
+        // ⚠️ 2026-07-26 修正:此前是"无条件 TRUSTED OVERRIDE",假设运动处方的
+        // "基础体重"一定等于被测者体重。但某些 InBody 报告模板/型号会在运动处方
+        // 段落印刷**默认/模板值**(如 "基础体重：30 kg"),与被测者实际体重(67.6 kg)
+        // 完全无关。无条件覆盖会把主路径解析正确的值冲掉(用户报告:67.6→30)。
+        //
+        // 新策略(三态):
+        //   1. 主路径有值 + 运动处方值 ≈ 一致(容差 0.5kg) → 采信运动处方
+        //      (印刷体 OCR 比柱状图稳,IMG_2245 原始救援场景)。
+        //   2. 主路径有值 + 运动处方值冲突(>0.5kg) → 用体重行的**印刷正常范围**
+        //      仲裁:落在范围内的候选更可信。典型场景:
+        //        - IMG_2245:chart=238(轴刻度污染) vs 处方=68.1,范围 53.4~72.3
+        //          → 238 出界、68.1 在界内 → 信 68.1(原 Pattern F 救援场景)
+        //        - 2026-07-26 报告:chart=67.6 vs 处方=30(模板默认值),范围 52.8~71.4
+        //          → 67.6 在界内、30 出界 → 信 67.6(本次 bug 修复)
+        //      若两个候选都落/都不落在范围内(印刷范围缺失或模糊),退回采信
+        //      运动处方 —— 印刷体 OCR 平均而言仍比柱状图稳。
+        //   3. 主路径无值(nil) + 运动处方有值 → 运动处方救援(Pattern F 原始意图)。
+        //   4. 主路径无值 + 运动处方无值 → 保持 nil,failedFields 已含 "weight"。
+        if let prescription = extractWeightFromExercisePrescription(
             boxes: boxes,
             expected: 20...250
         ) {
-            if let corrected = corrections?("weight", trusted.rawText) {
-                values["weight"] = corrected
-            } else {
-                values["weight"] = trusted.value
+            let chartValue = values["weight"]
+            switch chartValue {
+            case .some(let chart) where abs(chart - prescription.value) <= 0.5:
+                // 场景 1:一致 —— 采信印刷体(更可靠)
+                if let corrected = corrections?("weight", prescription.rawText) {
+                    values["weight"] = corrected
+                } else {
+                    values["weight"] = prescription.value
+                }
+                report.rawTexts["weight"] = prescription.rawText
+                report.failedFields.remove("weight")
+            case .some(let chart):
+                // 场景 2:冲突 —— 印刷正常范围仲裁
+                let printedRange = findWeightRowPrintedRange(in: boxes)
+                let chartInRange = printedRange?.contains(chart) ?? false
+                let prescInRange = printedRange?.contains(prescription.value) ?? false
+                let winner: (value: Double, rawText: String)?
+                if chartInRange && !prescInRange {
+                    winner = (chart, report.rawTexts["weight"] ?? "")
+                } else if prescInRange && !chartInRange {
+                    winner = prescription
+                } else {
+                    // 都在/都不在范围内,或没有印刷范围 —— 采信印刷体
+                    winner = prescription
+                }
+                if let w = winner {
+                    if let corrected = corrections?("weight", w.rawText) {
+                        values["weight"] = corrected
+                    } else {
+                        values["weight"] = w.value
+                    }
+                    report.rawTexts["weight"] = w.rawText
+                }
+                report.failedFields.remove("weight")
+            case .none:
+                // 场景 3:主路径失败,运动处方救援
+                if let corrected = corrections?("weight", prescription.rawText) {
+                    values["weight"] = corrected
+                } else {
+                    values["weight"] = prescription.value
+                }
+                report.rawTexts["weight"] = prescription.rawText
+                report.failedFields.remove("weight")
             }
-            report.rawTexts["weight"] = trusted.rawText
-            report.failedFields.remove("weight")
         }
 
         report.weight           = values["weight"]
@@ -352,6 +400,31 @@ final class OCRService: Sendable {
         report.bodyFatMass    = reject(report.bodyFatMass,    field: "bodyFatMass")
         report.totalBodyWater = reject(report.totalBodyWater, field: "totalBodyWater")
         report.leanBodyMass   = reject(report.leanBodyMass,   field: "leanBodyMass")
+    }
+
+    /// 在体重 bar-chart 行附近扫描印刷的"正常范围"box(如 `52.8~71.4`),
+    /// 用于 Pattern F 冲突仲裁。仅当能定位"体重"标签、且同行右侧存在
+    /// `isPureRange` box 时返回;否则返回 nil(老报告/裁剪图)。
+    ///
+    /// 实现要点与 `findValue` 的 Plan B 保持一致:rowTol 用标签字高放大 1.8,
+    /// 并排除被 `去脂体重` 竞争匹配的标签(Fix 4 的简化版)。
+    private func findWeightRowPrintedRange(in boxes: [TextBox]) -> ClosedRange<Double>? {
+        // 定位体重标签(排除"去脂体重"这类含"体重"的竞争标签)
+        let weightLabels = boxes.filter { b in
+            containsKey(b.text, key: "体重") && !containsKey(b.text, key: "去脂体重")
+        }
+        for label in weightLabels {
+            let rowTol = max(label.box.height, 0.012) * 1.8
+            let range = boxes
+                .filter { $0.left > label.right - 0.005 }
+                .filter { abs($0.cy - label.cy) < rowTol }
+                .filter { isPureRange($0.text) }
+                .sorted { abs($0.cy - label.cy) < abs($1.cy - label.cy) }
+                .compactMap { parsePrintedRange($0.text) }
+                .first
+            if let r = range { return r }
+        }
+        return nil
     }
 
     /// 从 InBody 230 "运动处方" 段落抽取"基础体重"印刷数值。
@@ -455,8 +528,7 @@ final class OCRService: Sendable {
         for keys: [String],
         in boxes: [TextBox],
         expected: ClosedRange<Double>,
-        competitorKeys: [String] = [],
-        intValue: Bool = false
+        competitorKeys: [String] = []
     ) -> (value: Double, rawText: String)? {
         // 优先匹配更长、更独特的关键字
         let sortedKeys = keys.sorted { $0.count > $1.count }
@@ -547,57 +619,10 @@ final class OCRService: Sendable {
                     return (n, b)
                 }
 
-            // ── Pattern G (2026-07-26): 源头剔除轴刻度 ─────────────────────
-            // 检测同行候选中是否存在"等距整数群"(柱状图坐标轴刻度特征)。
-            // 若存在,把这些轴刻度值从候选池里彻底移除 —— 不仅 Plan A 评分
-            // 不再看到它们,所有兜底分支(兜底 1/2/3)也不会再选到它们。
-            //
-            // 这是"体重 67.6 被识别成 30"的根因修复:旧逻辑只在评分里给轴
-            // 刻度 -5 分,但其他加分(+2 字号/+1 最右/+2 内圈=+5)可以完全
-            // 抵消,让轴刻度以净分 0 胜出;且 `pickHighestScoring` 返回 nil
-            // 后兜底逻辑又把轴刻度选出来。源头剔除一劳永逸。
-            let axisTickValues = detectAxisTickValues(from: rowCandidates, allBoxes: boxes)
-            let filteredCandidates: [(value: Double, box: TextBox)] =
-                axisTickValues.isEmpty
-                ? rowCandidates
-                : rowCandidates.filter { !axisTickValues.contains($0.value) }
-
-            // ── Pattern H (2026-07-26): 非整数字段拒绝孤立"裸整数" ──────────
-            // 体重/骨骼肌/体脂肪等字段的实测值通常是小数或带 kg 单位。
-            // 若过滤后同行只剩一个整数候选,且文本内无单位/小数,也检测不到
-            // 右侧紧邻的单位 box,则它极可能是漏网的坐标轴刻度(如 lone 30)。
-            // 仅对宽松区间字段(主要是体重 20...250)启用,避免误伤体脂肪量
-            // (1...100)这类实测值本就是整数的字段。
-            if !intValue,
-               (expected.upperBound - expected.lowerBound) > 100,
-               filteredCandidates.count == 1,
-               let only = filteredCandidates.first,
-               only.value.truncatingRemainder(dividingBy: 1) == 0,
-               !only.box.text.contains(".") {
-                let unitRegex = try? NSRegularExpression(
-                    pattern: #"^(kg|g|%|kcal|cm|ml|mm)$"#,
-                    options: [.caseInsensitive]
-                )
-                let hasAdjacentUnit = boxes.contains { b in
-                    if b.box == only.box.box && b.text == only.box.text { return false }
-                    let dx = b.left - only.box.right
-                    let dy = abs(b.cy - only.box.cy)
-                    let isClose = dx > -0.005 && dx < max(only.box.box.width, 0.03) * 1.5
-                        && dy < max(only.box.box.height, b.box.height) * 1.2
-                    guard isClose else { return false }
-                    let t = b.text.trimmingCharacters(in: .whitespaces)
-                    let range = NSRange(t.startIndex..., in: t)
-                    return unitRegex?.firstMatch(in: t, options: [], range: range) != nil
-                }
-                if !hasAdjacentUnit {
-                    continue
-                }
-            }
-
             // ── Plan A:候选评分 ─────────────────────────────────────────────
             // 在 narrowed 区间内的候选先做评分;若全军覆没再回到 expected。
-            let inNarrowed = filteredCandidates.filter { narrowed.contains($0.value) }
-            let inExpected = filteredCandidates.filter { expected.contains($0.value) }
+            let inNarrowed = rowCandidates.filter { narrowed.contains($0.value) }
+            let inExpected = rowCandidates.filter { expected.contains($0.value) }
 
             // ── Pattern D (2026-05-24): "硬收紧" ─────────────────────────────
             // 当行内印刷范围存在但所有同行数字候选都落在 narrowed 之外,
@@ -617,7 +642,7 @@ final class OCRService: Sendable {
             if !pool.isEmpty {
                 if let best = pickHighestScoring(
                     pool,
-                    allRowCandidates: filteredCandidates,
+                    allRowCandidates: rowCandidates,
                     labelCy: label.cy,
                     rowTol: rowTol
                 ) {
@@ -626,8 +651,8 @@ final class OCRService: Sendable {
             }
 
             // ── 兜底 1:仍有行内候选 → 取距离 expected 最近的(老逻辑) ─────────
-            if !filteredCandidates.isEmpty {
-                if let best = filteredCandidates.min(by: {
+            if !rowCandidates.isEmpty {
+                if let best = rowCandidates.min(by: {
                     distanceToRange($0.value, expected) < distanceToRange($1.value, expected)
                 }), distanceToRange(best.value, expected) <= expected.upperBound * 0.5 {
                     return (best.value, best.box.text)
@@ -643,7 +668,6 @@ final class OCRService: Sendable {
                     guard let n = primaryNumber(in: b.text, excludingKeys: keys) else { return nil }
                     return (n, b.cx, b.text)
                 }
-                .filter { axisTickValues.isEmpty || !axisTickValues.contains($0.0) }
             if let hit = rowNumbersIncludingRange.first(where: { expected.contains($0.0) }) {
                 return (hit.0, hit.2)
             }
@@ -658,7 +682,6 @@ final class OCRService: Sendable {
                     guard let n = primaryNumber(in: b.text, excludingKeys: keys) else { return nil }
                     return (n, label.cy - b.cy, b.text)
                 }
-                .filter { axisTickValues.isEmpty || !axisTickValues.contains($0.0) }
                 .sorted { $0.1 < $1.1 }
             if let hit = below.first(where: { expected.contains($0.0) }), hit.1 < 0.10 {
                 return (hit.0, hit.2)
@@ -666,86 +689,6 @@ final class OCRService: Sendable {
         }
 
         return nil
-    }
-
-    /// 检测同行候选中是否存在"等距整数群"（柱状图坐标轴刻度特征）。
-    ///
-    /// InBody 230 每个带柱状图的字段行都有 5 个左右等距整数刻度
-    /// (如体重行 30/55/80/105/130,体脂肪行 5/10/15/20/25),它们全部落在
-    /// 字段的宽松 `expected` 区间内,是"轴刻度被误读为实测值"的根因。
-    ///
-    /// 判定:取候选中所有整数,按 cx 排序,若 ≥ 3 个且相邻 cx 间距的
-    /// (max-min)/mean < 0.4,则判为等差数列。**只返回真正落在等距序列
-    /// 位置上的那些整数**——序列之外的整数(如实测值 68,虽是整数但
-    /// cx 偏离等距网格)不会被误判。
-    ///
-    /// 额外保护:右侧紧邻单位 box(kg/%/kcal 等)的整数会被视为实测值,
-    /// 不参与等距序列构建,避免"68 kg"这种合法整数实测值被当作轴刻度。
-    private func detectAxisTickValues(
-        from candidates: [(value: Double, box: TextBox)],
-        allBoxes boxes: [TextBox]
-    ) -> Set<Double> {
-        let unitRegex = try? NSRegularExpression(
-            pattern: #"^(kg|g|%|kcal|cm|ml|mm)$"#,
-            options: [.caseInsensitive]
-        )
-        let intCandidates = candidates
-            .filter { $0.value.truncatingRemainder(dividingBy: 1) == 0 }
-            .filter { cand in
-                // 若该整数右侧紧邻一个单位 box,则它是实测值而非轴刻度
-                let hasAdjacentUnit = boxes.contains { b in
-                    // 跳过自己
-                    if b.box == cand.box.box && b.text == cand.box.text { return false }
-                    let dx = b.left - cand.box.right
-                    let dy = abs(b.cy - cand.box.cy)
-                    let isCloseHorizontally = dx > -0.005 && dx < max(cand.box.box.width, 0.03) * 1.5
-                    let isSameRow = dy < max(cand.box.box.height, b.box.height) * 1.2
-                    guard isCloseHorizontally && isSameRow else { return false }
-                    let t = b.text.trimmingCharacters(in: .whitespaces)
-                    guard !t.isEmpty else { return false }
-                    let range = NSRange(t.startIndex..., in: t)
-                    return unitRegex?.firstMatch(in: t, options: [], range: range) != nil
-                }
-                return !hasAdjacentUnit
-            }
-            .sorted { $0.box.cx < $1.box.cx }
-        guard intCandidates.count >= 3 else { return [] }
-        let xs = intCandidates.map { $0.box.cx }
-        var gaps: [CGFloat] = []
-        for i in 1..<xs.count { gaps.append(xs[i] - xs[i - 1]) }
-        let meanGap = gaps.reduce(0, +) / CGFloat(gaps.count)
-        guard meanGap > 0.001 else { return [] }
-        let spread = (gaps.max()! - gaps.min()!) / meanGap
-        guard spread < 0.4 else { return [] }
-
-        // 只把"间距符合等距网格"的整数标记为轴刻度。
-        // 序列首尾及中间每个点的相邻间距都应接近 meanGap(容差 ±50%),
-        // 否则视为游离于序列之外(如实测值 68 夹在 55 和 80 之间但 cx 偏离)。
-        var tickValues: Set<Double> = []
-        for i in 0..<intCandidates.count {
-            let leftGap = i > 0 ? xs[i] - xs[i - 1] : nil
-            let rightGap = i < xs.count - 1 ? xs[i + 1] - xs[i] : nil
-            // 端点只有单侧间距,要求该侧间距落在 [0.5, 1.5] × meanGap 内;
-            // 中间点要求两侧间距都在容差内,避免游离整数(如实测值 68)
-            // 因一侧间距较大而被误判。
-            let isTick: Bool = {
-                switch (leftGap, rightGap) {
-                case let (l?, r?):
-                    return l >= meanGap * 0.5 && l <= meanGap * 1.5
-                        && r >= meanGap * 0.5 && r <= meanGap * 1.5
-                case let (l?, nil):
-                    return l >= meanGap * 0.5 && l <= meanGap * 1.5
-                case let (nil, r?):
-                    return r >= meanGap * 0.5 && r <= meanGap * 1.5
-                case (nil, nil):
-                    return false
-                }
-            }()
-            if isTick {
-                tickValues.insert(intCandidates[i].value)
-            }
-        }
-        return tickValues
     }
 
     /// 候选评分器(Plan A 核心)。
@@ -756,9 +699,10 @@ final class OCRService: Sendable {
     ///   - **+2**:值是小数(原始文本含 `.`) —— 实测值通常小数,刻度通常整数。
     ///   - **+2**:box 高度位于行内候选的上四分位 —— 实测值字号通常 2-3× 于刻度。
     ///   - **+1**:本候选是行内最靠右的 —— 实测值通常在 bar 末端。
+    ///   - **-5**:命中"等距整数群"(3+ 个整数候选间距大致相等) —— 轴刻度特征。
     ///
-    /// 注:等距整数群(轴刻度)的剔除已上移到 `findValue` 层,在构建
-    /// `rowCandidates` 时就过滤掉了,因此本函数不再需要 -5 扣分逻辑。
+    /// 等距判定:取候选中所有整数,按 cx 排序,若 3+ 个且相邻 cx 间距的
+    /// (max-min)/mean < 0.4,则判为等差数列;序列里的每个值都扣分。
     private func pickHighestScoring(
         _ pool: [(value: Double, box: TextBox)],
         allRowCandidates: [(value: Double, box: TextBox)],
@@ -772,6 +716,22 @@ final class OCRService: Sendable {
         let q3Height: CGFloat = heights.isEmpty
             ? 0
             : heights[min(heights.count - 1, (heights.count * 3) / 4)]
+
+        // 等距整数群检测:整行候选里的整数 cx 是否近似等差
+        let intCandidates = allRowCandidates
+            .filter { $0.value.truncatingRemainder(dividingBy: 1) == 0 }
+            .sorted { $0.box.cx < $1.box.cx }
+        let axisValueSet: Set<Double> = {
+            guard intCandidates.count >= 3 else { return [] }
+            let xs = intCandidates.map { $0.box.cx }
+            var gaps: [CGFloat] = []
+            for i in 1..<xs.count { gaps.append(xs[i] - xs[i - 1]) }
+            let meanGap = gaps.reduce(0, +) / CGFloat(gaps.count)
+            guard meanGap > 0.001 else { return [] }
+            let spread = (gaps.max()! - gaps.min()!) / meanGap
+            // 间距相对均匀(spread < 0.4) → 视为坐标轴
+            return spread < 0.4 ? Set(intCandidates.map { $0.value }) : []
+        }()
 
         // 最右候选(用 pool 而不是 allRow,保证落在合理区间内)
         let rightmostCx = pool.map { $0.box.cx }.max() ?? 0
@@ -810,6 +770,10 @@ final class OCRService: Sendable {
             let cyDist = abs(cand.box.cy - labelCy)
             if cyDist <= rowTol * 0.4 {
                 s += 2
+            }
+            // -5 等距整数群成员
+            if axisValueSet.contains(cand.value) {
+                s -= 5
             }
             return Scored(value: cand.value, box: cand.box, score: s)
         }

@@ -192,6 +192,13 @@ final class ScanViewModel {
         }
     }
 
+    /// 仅关闭超时错误浮层，不推进任何状态。
+    /// 用于批量「重新识别」场景：超时后 reparse 循环已自行继续/结束，
+    /// 浮层只需关闭，不能调 `skipAfterTimeout`（那会污染单张导入的索引状态）。
+    func dismissOCRTimeoutError() {
+        ocrTimeoutError = nil
+    }
+
     /// 主线程看门狗：检测主线程是否被同步阻塞。
     /// 在后台 GCD 线程上每 2 秒向主队列派发一个空 block，如果 1 秒内没执行，
     /// 说明主线程被卡死，打印线程栈到 stderr（Xcode Console 可见）。
@@ -656,10 +663,13 @@ final class ScanViewModel {
     /// - Returns: 新解析出的 `ParsedReport`，调用方可用来展示前后对比。
     /// - Throws: `ReparseError` —— 见各 case 说明。
     @MainActor
+    /// - Parameter performOCR: 可注入的 OCR 执行闭包（主要用于测试，注入挂起/桩实现）。
+    ///   传 nil 时走真实 `OCRService.parseReport`。
     static func reparseExistingReport(
         _ record: InBodyRecord,
         context: ModelContext,
-        ocrService: OCRService = OCRService()
+        ocrService: OCRService = OCRService(),
+        performOCR: (@Sendable (UIImage) async -> OCRService.ParsedReport?)? = nil
     ) async throws -> OCRService.ParsedReport {
         // 解析原图来源：优先用随记录持久化的 `photoData`（始终本地、不依赖相册/权限/iCloud），
         // 仅当没有 photoData 时才回退到通过 `photoAssetIdentifier` 重新从相册抓取 PHAsset。
@@ -698,9 +708,15 @@ final class ScanViewModel {
         }
 
         let ocr = ocrService
-        let result: OCRService.ParsedReport? = await Task.detached(priority: .userInitiated) {
-            try? ocr.parseReport(from: image, corrections: lookup)
-        }.value
+        let result: OCRService.ParsedReport?
+        if let performOCR {
+            // 测试注入路径：超时保护由调用方（reparseDuplicateRecords）负责。
+            result = await performOCR(image)
+        } else {
+            result = await Task.detached(priority: .userInitiated) {
+                try? ocr.parseReport(from: image, corrections: lookup)
+            }.value
+        }
 
         guard var parsed = result else {
             throw ReparseError.ocrFailed
@@ -764,9 +780,20 @@ final class ScanViewModel {
     /// - 来源：`duplicateAssetIds`（在 `parseNextPhoto` 的去重分支累积）。
     /// - 进度：通过 `reparseIndex` / `reparseTotal` 暴露给 UI，文案见 `parseStageMessage`。
     /// - 行为：单条失败不中断，记入 `errors` 继续下一条（best-effort）。
+    /// - 超时保护：每条 OCR 在 `ocrTimeoutSeconds` 内未返回则视为该条失败，
+    ///   并写入 `ocrTimeoutError`（可复制诊断信息，PhotoScanView 错误浮层展示）。
+    ///   防止 OCR 死锁导致「重新识别中 N/M…」无限卡住（真机曾卡 10 分钟）。
+    /// - 取消：`Task.isCancelled` 时每条之间检查并提前退出。
     /// - 完成后保留 `duplicateAssetIds` 不变，便于 UI 显示「X / Y 已更新」汇总。
+    ///
+    /// - Parameters:
+    ///   - ocrTimeoutSeconds: 单条 OCR 超时秒数，默认 10（与正常导入路径一致）。
+    ///   - performOCR: 可注入的 OCR 执行闭包（主要用于测试），nil 走真实 OCR。
     @MainActor
-    func reparseDuplicateRecords() async -> (succeeded: Int, failed: Int, errors: [(assetId: String, error: Error)]) {
+    func reparseDuplicateRecords(
+        ocrTimeoutSeconds: TimeInterval = 10,
+        performOCR: (@Sendable (UIImage) async -> OCRService.ParsedReport?)? = nil
+    ) async -> (succeeded: Int, failed: Int, errors: [(assetId: String, error: Error)]) {
         LoggerService.shared.log("[ScanViewModel.reparseDuplicateRecords] 被调用, duplicateAssetIds.count = \(duplicateAssetIds.count)")
 
         // 批量「重新识别」会逐张重新跑 OCR，可能持续数分钟。
@@ -806,6 +833,13 @@ final class ScanViewModel {
         var errors: [(assetId: String, error: Error)] = []
 
         for assetId in ids {
+            // 取消检查：用户点「取消」时每条之间退出（OCR 内部由 withCancellableDetached 的
+            // cancellation handler 立即 resume，不会卡在单条 OCR 上）。
+            if Task.isCancelled {
+                LoggerService.shared.log("[ScanViewModel.reparseDuplicateRecords] 已取消，退出循环")
+                break
+            }
+
             reparseIndex += 1
             parseStageMessage = "正在重新识别 \(reparseIndex)/\(reparseTotal)…"
 
@@ -829,10 +863,36 @@ final class ScanViewModel {
                 continue
             }
 
-            do {
-                _ = try await Self.reparseExistingReport(target, context: context, ocrService: ocrService)
+            // 单条 reparse 套超时保护：OCR 死锁时（如真机曾卡 10 分钟）按失败处理
+            // 并继续下一条，而不是让整个批量无限卡住。超时诊断写入 `ocrTimeoutError`，
+            // PhotoScanView 的 `ocrTimeoutErrorOverlay` 会展示可复制的报错框。
+            let capturedAssetId = assetId
+            let ocrService = self.ocrService
+            let ocrResult: (value: Result<OCRService.ParsedReport, Error>, timedOut: Bool) =
+                await withCancellableDetached(
+                    {
+                        do {
+                            let parsed = try await Self.reparseExistingReport(
+                                target, context: context, ocrService: ocrService,
+                                performOCR: performOCR
+                            )
+                            return .success(parsed)
+                        } catch {
+                            return .failure(error)
+                        }
+                    },
+                    onCancelled: { .failure(CancellationError()) },
+                    timeoutSeconds: ocrTimeoutSeconds,
+                    onTimeout: { .failure(ReparseError.ocrFailed) },
+                    diagnosticContext: {
+                        "Asset ID: \(capturedAssetId)\n阶段: 重新识别（批量）\n超时阈值: \(ocrTimeoutSeconds) 秒"
+                    }
+                )
+
+            switch ocrResult.value {
+            case .success:
                 succeeded += 1
-            } catch {
+            case .failure(let error):
                 failed += 1
                 errors.append((assetId, error))
             }
